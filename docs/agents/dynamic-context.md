@@ -185,6 +185,14 @@ decision; a low tier that systematically prefers 256 contradicts the
 ground-truth calibration and warrants re-checking the crop coordinates or the
 sample selection.
 
+First blind pass (12 cases, 4 per tier): 7/12 came back "same". The five
+non-ties split 128 ×2, 64 ×2, 256 ×1; in the high tier the picks were 128, 64,
+64 and one tie, so the largest mask never preferred 256, and the case with the
+largest pixel difference (15.54 mean inside the mask) was also a tie. With four
+cases per tier this is weak evidence, but it points the same way as the
+ground-truth calibration: there is no visible gain from a larger window, and
+pixel difference alone does not predict preference.
+
 ## Sample register
 
 The original ten pairs now live in `~/下载` together with 29 later samples; the
