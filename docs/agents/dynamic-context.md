@@ -160,6 +160,31 @@ for every row):
   TorchScript's profiling executor is slow for the first two forwards of a graph
   (up to 1.8 s here), so the script discards them (`time_first` keeps the number).
 
+### Blind human check
+
+`benchmarks/blind_padding_eval.py` answers "does the bigger window look better"
+without revealing which pad is which. It scans every pair, drops masks above
+`--max-area` (default 0.05 of the image) and cases whose 64/128/256 results
+differ by less than `--min-diff` mean abs inside the mask (default 1.0; below
+that the three crops are visually identical and the case carries no signal),
+then picks `--per-tier` cases per complexity tier. Each case shows the source,
+a red mask outline, and A/B/C with the pad order shuffled per `--seed`; choices
+live in localStorage and "submit" reveals the mapping and downloads
+`answers.json`.
+
+```bash
+conda run -n iopaint python benchmarks/blind_padding_eval.py \
+  --sample-dir ~/下载 --per-tier 4
+# open ~/下载/blind-eval/index.html
+```
+
+Output defaults to `<sample-dir>/blind-eval` rather than `/tmp`, so the images
+survive a reboot. Read the answers against the tiers: a low tier that mostly
+says "same" and a high tier that prefers the larger pad supports the current
+decision; a low tier that systematically prefers 256 contradicts the
+ground-truth calibration and warrants re-checking the crop coordinates or the
+sample selection.
+
 ## Sample register
 
 The original ten pairs now live in `~/下载` together with 29 later samples; the
