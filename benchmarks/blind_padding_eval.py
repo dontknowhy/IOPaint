@@ -144,12 +144,18 @@ def display_crop(image: np.ndarray, mask: np.ndarray, margin: int) -> tuple:
 def fit_for_display(crop: np.ndarray, max_side: int) -> np.ndarray:
     h, w = crop.shape[:2]
     scale = min(1.0, max_side / max(h, w))
+    interpolation = cv2.INTER_AREA
     if scale >= 1.0:
-        return crop
+        # 小 mask 的裁块只有两三百像素，放大到短边 420 再交给页面，点击看大图时
+        # 不需要浏览器再插值；INTER_NEAREST 保留原始像素差。
+        if min(h, w) >= 420:
+            return crop
+        scale = 420 / min(h, w)
+        interpolation = cv2.INTER_NEAREST
     return cv2.resize(
         crop,
         (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-        interpolation=cv2.INTER_AREA,
+        interpolation=interpolation,
     )
 
 
@@ -160,17 +166,139 @@ def run_pad(model, image: np.ndarray, mask: np.ndarray, pad: int) -> np.ndarray:
     return model(rgb, mask, request)
 
 
+HTML_TEMPLATE = r'''<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Padding 盲评</title>
+<style>
+:root { color-scheme: light dark; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1280px; padding: 24px; font: 15px/1.5 system-ui, sans-serif; }
+h1 { font-size: 20px; margin: 0 0 8px; }
+.hint { opacity: .75; margin: 0 0 20px; }
+.card { border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 10px; padding: 12px 14px 14px; margin: 0 0 20px; }
+.card header { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+.card h2 { font-size: 15px; margin: 0; }
+.meta { font-size: 12px; opacity: .65; }
+.context { display: flex; gap: 10px; margin: 10px 0 0; }
+.context figure { margin: 0; }
+.context img { height: 110px; width: auto; display: block; border-radius: 6px;
+  border: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+.figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px; margin: 12px 0; }
+figure { margin: 0; }
+figure img { width: 100%; height: auto; display: block; border-radius: 6px;
+  background: #8882; cursor: zoom-in; }
+figcaption { font-size: 13px; opacity: .75; padding-top: 5px; }
+.choices { display: flex; gap: 8px; flex-wrap: wrap; }
+.choices button { font: inherit; padding: 5px 16px; border-radius: 6px; cursor: pointer;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  background: transparent; color: inherit; }
+.choices button.chosen { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+footer { position: sticky; bottom: 0; padding: 12px 0; z-index: 2;
+  background: color-mix(in srgb, Canvas 85%, transparent); backdrop-filter: blur(6px); }
+footer button { font: inherit; padding: 6px 16px; border-radius: 6px; cursor: pointer; }
+#progress { margin-left: 8px; font-size: 13px; opacity: .75; }
+#report { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 8px;
+  padding: 12px; margin-top: 12px; display: none; }
+#lightbox { position: fixed; inset: 0; display: none; align-items: center;
+  justify-content: center; background: #000d; z-index: 10; cursor: zoom-out; }
+#lightbox.open { display: flex; }
+#lightbox img { max-width: 96vw; max-height: 94vh; }
+@media (max-width: 760px) {
+  .figures { grid-template-columns: 1fr; }
+  .context img { height: 80px; }
+}
+</style>
+</head>
+<body>
+<h1>Padding 盲评</h1>
+<p class="hint">每张样本的三个结果是同一块画面、不同 padding 的重绘。字母已打乱，
+页面不会显示具体数值；点图可放大，凭你的判断选更像原场景、接缝更自然的一张。选完
+点“提交并揭晓”再显示映射。</p>
+__CARDS__
+<footer>
+  <button type="button" id="submit">提交并揭晓</button>
+  <span id="progress">已评 0 / __TOTAL__</span>
+  <button type="button" id="download" disabled>下载 answers.json</button>
+</footer>
+<pre id="report"></pre>
+<div id="lightbox"><img alt=""></div>
+<script>
+const KEY = "padding-blind-eval-v2";
+const KEYDATA = __KEYDATA__;
+const choices = JSON.parse(localStorage.getItem(KEY) || "{}");
+const total = __TOTAL__;
+function paint() {
+  document.querySelectorAll(".choices button").forEach((btn) => {
+    const id = btn.dataset.case, value = btn.dataset.choice;
+    btn.classList.toggle("chosen", choices[id] === value);
+  });
+  const done = Array.from({length: total}, (_, i) => choices[i]).filter(Boolean).length;
+  document.getElementById("progress").textContent = `已评 ${done} / ${total}`;
+}
+document.querySelectorAll(".choices button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    choices[btn.dataset.case] = btn.dataset.choice;
+    localStorage.setItem(KEY, JSON.stringify(choices));
+    paint();
+  });
+});
+paint();
+
+const lightbox = document.getElementById("lightbox");
+const lightboxImg = lightbox.querySelector("img");
+document.querySelectorAll(".card img").forEach((img) => {
+  img.addEventListener("click", () => {
+    lightboxImg.src = img.src;
+    lightbox.classList.add("open");
+  });
+});
+lightbox.addEventListener("click", () => lightbox.classList.remove("open"));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") lightbox.classList.remove("open");
+});
+
+document.getElementById("submit").addEventListener("click", () => {
+  const counts = {};
+  const rows = KEYDATA.cases.map((item, index) => {
+    const choice = choices[index] || "unrated";
+    counts[choice] = (counts[choice] || 0) + 1;
+    let picked = "-";
+    if (choice !== "same" && choice !== "unrated") picked = item.pads[choice];
+    return `${String(index + 1).padStart(2, "0")}  ${item.stem}  选 ${choice}  实际 pad ${picked}`;
+  });
+  const payload = {choices, key: KEYDATA, counts};
+  const report = document.getElementById("report");
+  report.textContent = rows.join("\n") + "\n\n" + JSON.stringify(payload, null, 1);
+  report.style.display = "block";
+  const blob = new Blob([JSON.stringify(payload, null, 1)], {type: "application/json"});
+  const link = document.getElementById("download");
+  link.href = URL.createObjectURL(blob);
+  link.download = "answers.json";
+  link.disabled = false;
+});
+</script>
+</body>
+</html>
+'''
+
 def write_html(out_dir: Path, cases: List[dict], pads: List[int], key: dict) -> None:
     cards = []
     for index, case in enumerate(cases):
-        figures = [
-            ("原图", f"images/{index:02d}_source.png"),
-            ("mask 位置", f"images/{index:02d}_outline.png"),
-        ] + [(label, f"images/{index:02d}_{label}.png") for label in LABELS[: len(pads)]]
-        figures_html = "".join(
-            f'<figure><img src="{src}" alt="{html.escape(name)}">'
-            f"<figcaption>{html.escape(name)}</figcaption></figure>"
-            for name, src in figures
+        context = "".join(
+            f'<figure><img src="images/{index:02d}_{name}.png" alt="{label}">'
+            f"<figcaption>{label}</figcaption></figure>"
+            for name, label in (("source", "原图"), ("outline", "mask 位置（红框）"))
+        )
+        figures = "".join(
+            f'<figure><img src="images/{index:02d}_{label}.png" alt="{label}">'
+            f"<figcaption>{label}</figcaption></figure>"
+            for label in LABELS[: len(pads)]
         )
         buttons = "".join(
             f'<button type="button" data-case="{index}" data-choice="{label}">{label}</button>'
@@ -184,105 +312,17 @@ def write_html(out_dir: Path, cases: List[dict], pads: List[int], key: dict) -> 
             f'<header><h2>样本 {index + 1}</h2>'
             f'<span class="meta">复杂档 {html.escape(case["tier"])} · 复杂度 '
             f'{case["complexity"]:.3f}</span></header>'
-            f'<div class="figures">{figures_html}</div>'
+            f'<div class="context">{context}</div>'
+            f'<div class="figures">{figures}</div>'
             f'<div class="choices" data-case="{index}">{buttons}</div>'
             f"</section>"
         )
 
-    page = f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Padding 盲评</title>
-<style>
-:root {{ color-scheme: light dark; }}
-* {{ box-sizing: border-box; }}
-body {{ margin: 0 auto; max-width: 1200px; padding: 24px; font: 15px/1.5 system-ui, sans-serif; }}
-h1 {{ font-size: 20px; margin: 0 0 8px; }}
-.hint {{ opacity: .75; margin: 0 0 20px; }}
-.card {{ border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  border-radius: 10px; padding: 12px 14px 14px; margin: 0 0 18px; }}
-.card header {{ display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }}
-.card h2 {{ font-size: 15px; margin: 0; }}
-.meta {{ font-size: 12px; opacity: .65; }}
-.figures {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 10px; margin: 10px 0; }}
-figure {{ margin: 0; }}
-figure img {{ width: 100%; height: auto; display: block; border-radius: 6px;
-  background: #8883; }}
-figcaption {{ font-size: 12px; opacity: .7; padding-top: 4px; }}
-.choices {{ display: flex; gap: 8px; flex-wrap: wrap; }}
-.choices button {{ font: inherit; padding: 4px 14px; border-radius: 6px; cursor: pointer;
-  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
-  background: transparent; color: inherit; }}
-.choices button.chosen {{ background: #3b82f6; border-color: #3b82f6; color: #fff; }}
-footer {{ position: sticky; bottom: 0; padding: 12px 0;
-  background: color-mix(in srgb, Canvas 85%, transparent); backdrop-filter: blur(6px); }}
-footer button {{ font: inherit; padding: 6px 16px; border-radius: 6px; cursor: pointer; }}
-#progress {{ margin-left: 8px; font-size: 13px; opacity: .75; }}
-#report {{ white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 12px;
-  border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 8px;
-  padding: 12px; margin-top: 12px; display: none; }}
-</style>
-</head>
-<body>
-<h1>Padding 盲评</h1>
-<p class="hint">每张样本的三个结果是同一块画面、不同 padding 的重绘。字母已打乱，
-页面不会显示具体数值；凭你的判断选更像原场景、接缝更自然的一张。选完点“提交”
-再揭晓映射。</p>
-{''.join(cards)}
-<footer>
-  <button type="button" id="submit">提交并揭晓</button>
-  <span id="progress">已评 0 / {len(cases)}</span>
-  <button type="button" id="download" disabled>下载 answers.json</button>
-</footer>
-<pre id="report"></pre>
-<script>
-const KEY = "padding-blind-eval-v1";
-const KEYDATA = {json.dumps(key, ensure_ascii=False)};
-const choices = JSON.parse(localStorage.getItem(KEY) || "{{}}");
-const total = {len(cases)};
-function paint() {{
-  document.querySelectorAll(".choices button").forEach((btn) => {{
-    const id = btn.dataset.case, value = btn.dataset.choice;
-    btn.classList.toggle("chosen", choices[id] === value);
-  }});
-  const done = Array.from({{length: total}}, (_, i) => choices[i]).filter(Boolean).length;
-  document.getElementById("progress").textContent = `已评 ${{done}} / ${{total}}`;
-}}
-document.querySelectorAll(".choices button").forEach((btn) => {{
-  btn.addEventListener("click", () => {{
-    choices[btn.dataset.case] = btn.dataset.choice;
-    localStorage.setItem(KEY, JSON.stringify(choices));
-    paint();
-  }});
-}});
-paint();
-let reportText = "";
-document.getElementById("submit").addEventListener("click", () => {{
-  const counts = {{}};
-  const rows = KEYDATA.cases.map((item, index) => {{
-    const choice = choices[index] || "unrated";
-    counts[choice] = (counts[choice] || 0) + 1;
-    let picked = "-";
-    if (choice !== "same" && choice !== "unrated") picked = item.pads[choice];
-    return `${{String(index + 1).padStart(2, "0")}}  ${{item.stem}}  选 ${{choice}}  实际 pad ${{picked}}`;
-  }});
-  const payload = {{choices, key: KEYDATA, counts}};
-  const report = document.getElementById("report");
-  report.textContent = rows.join("\\n") + "\\n\\n" + JSON.stringify(payload, null, 1);
-  report.style.display = "block";
-  const blob = new Blob([JSON.stringify(payload, null, 1)], {{type: "application/json"}});
-  const link = document.getElementById("download");
-  link.href = URL.createObjectURL(blob);
-  link.download = "answers.json";
-  link.disabled = false;
-}});
-</script>
-</body>
-</html>
-"""
+    page = (
+        HTML_TEMPLATE.replace("__CARDS__", "".join(cards))
+        .replace("__TOTAL__", str(len(cases)))
+        .replace("__KEYDATA__", json.dumps(key, ensure_ascii=False))
+    )
     (out_dir / "index.html").write_text(page)
 
 

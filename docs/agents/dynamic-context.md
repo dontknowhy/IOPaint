@@ -185,13 +185,21 @@ decision; a low tier that systematically prefers 256 contradicts the
 ground-truth calibration and warrants re-checking the crop coordinates or the
 sample selection.
 
-First blind pass (12 cases, 4 per tier): 7/12 came back "same". The five
-non-ties split 128 ×2, 64 ×2, 256 ×1; in the high tier the picks were 128, 64,
-64 and one tie, so the largest mask never preferred 256, and the case with the
-largest pixel difference (15.54 mean inside the mask) was also a tie. With four
-cases per tier this is weak evidence, but it points the same way as the
-ground-truth calibration: there is no visible gain from a larger window, and
-pixel difference alone does not predict preference.
+Two blind passes, same page generator and shuffled A/B/C labels:
+
+- 12 cases (4 per tier): 7 ties; the five non-ties split 128 ×2, 64 ×2, 256 ×1.
+  The high tier picked 128, 64, 64 and one tie.
+- 20 cases (8 low, 8 mid, 4 high): 4 ties; picks split 64 ×5, 128 ×5, 256 ×6.
+  Per tier: low 256 ×4 / 128 ×2 / 2 ties, mid 128 ×3 / 64 ×2 / 256 ×1 / 2 ties,
+  high 64 ×3 / 256 ×1.
+
+Ten samples appeared in both passes; seven kept the same judgement after the
+labels were reshuffled. Combined, the 21 non-ties are 64 ×7, 128 ×7, 256 ×7.
+Neither pass shows a direction, including the high tier that the original
+expectation said should prefer 256, so the default stays geometry-only and the
+blind preference is recorded as evidence against raising padding rather than as
+a search for a numeric best. The larger second-round display raised the ties
+from 7/12 to 4/20, i.e. differences became visible without becoming preferable.
 
 ## Sample register
 
