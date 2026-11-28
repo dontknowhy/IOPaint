@@ -201,6 +201,15 @@ blind preference is recorded as evidence against raising padding rather than as
 a search for a numeric best. The larger second-round display raised the ties
 from 7/12 to 4/20, i.e. differences became visible without becoming preferable.
 
+A second ground-truth pass over the same 156-box scheme adds pad 384: mean PSNR
+128/256/384 = 30.04/30.07/29.99 dB, per-box wins (0.05 dB deadband) 57/38/33
+with 28 ties. 384 recovers nothing 256 missed. On the 39 sample pairs the
+geometry term never leaves `base_pad` — the largest mask is 1.23% of the image,
+far below `area_ratio_mid=0.05` — so every decision lands on pad 128 and
+`max_pad=512` is never reached. With the default `alpha=0`/`high_pad=128` the
+mapping's reachable range is 128–256 (geometry) or 128 (`force_pad` aside), so
+the ceiling is a guard, not a regime this sample set exercises.
+
 ## Sample register
 
 The original ten pairs now live in `~/下载` together with 29 later samples; the
