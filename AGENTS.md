@@ -23,8 +23,11 @@ Small, boring, in-style diffs: read the target file plus 1–2 files of the same
 reuse existing helpers instead of inventing new ones, and keep the change scoped to the task. Don't add abstractions,
 dependencies, config knobs or defensive branches nobody asked for; when the small diff would distort the code, rewrite
 and explain why. Say "not sure" instead of guessing, never edit code you haven't read, never edit a test to make it
-pass, and run no destructive command (force push, `rm -rf`, DB writes) without explicit approval. A bug fix ships with a
-test that fails before it; a feature covers the normal path plus 1–2 edges. Before handing off run
+pass, and run no destructive command (force push, `rm -rf`, DB writes) without explicit approval. Ask before other
+heavy side effects too — starting a server, installing dependencies, a full build or screenshot run — naming the reason;
+the handoff check below is the standing exception. For a non-trivial task, post a short execution draft (steps plus any
+heavy operation it would need) and start after confirmation. A bug fix ships with a test that fails before it; a
+feature covers the normal path plus 1–2 edges. Before handing off run
 `bash scripts/check.sh` (see [Health check](#health-check)) and report what changed, what was skipped, and what is still
 uncertain.
 

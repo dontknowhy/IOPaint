@@ -10,6 +10,9 @@ one-paragraph summary; this file is the long form.
   that is enough; do not scan the whole repo.
 - Reuse existing helpers / constants / types; re-inventing a wheel is forbidden.
 - When no existing pattern covers the task, state your approach in the reply first, then start.
+- Reconnaissance is cheap but bounded: an outline or a targeted section read beats a whole-file dump, and a structured
+  search beats a directory walk. If the task would need a broad scan or a tool outside the normal set, say so and why
+  before running it.
 
 ## 2. Minimal change
 
@@ -19,7 +22,9 @@ one-paragraph summary; this file is the long form.
   (same exception as above).
 - Keep the code as simple as possible: clear structure, no redundant abstraction — fewer characters or a clever trick is
   not the point; readability beats line count.
-- For a large change, present the approach and the impact surface first; start once confirmed.
+- A non-trivial task starts with a short execution draft in the reply — plan, steps, and the heavy operations it would
+  need — and work starts after the human confirms. A docs or typo task gets a one-line draft, not a ceremony; a large
+  change also names its impact surface.
 - If 3 edited lines do, do not rewrite the function; but **never twist the code to keep the diff small** — rewrite when a
   rewrite is right, and the price is explaining clearly why.
 
@@ -51,6 +56,9 @@ style rather than typing an untyped module, and keep new or changed lines type-c
 - State every implicit assumption (input range, concurrency, null, ordering) explicitly in the reply.
 - Do not change tests on your own to make them pass; when a test fails, suspect the implementation first.
 - Do not run destructive commands (`rm -rf`, force push, database changes) unless explicitly authorized.
+- Heavy side effects beyond the edit itself — starting a server, installing dependencies, a full build, a screenshot/UI
+  run, an automated test sweep — need a stated reason and consent first. The repo's handoff check
+  (`bash scripts/check.sh`, #7) is the standing exception: it is part of delivery, not an exploratory operation.
 
 ## 6. Tests
 
@@ -67,6 +75,8 @@ Frontend tests are Vitest, under `cd web_app`.
 - Self-check after finishing: does lint / type check / test pass (`bash scripts/check.sh`: frontend lint + test + build,
   dist copy, fast pytest, then the new-code type check — see AGENTS.md → Health check)? Are there unrelated edits in the
   diff?
+- Read the diff before reacting to a failure: check the change matches the intended shape, then re-run the failed
+  check. Blind retry loops and speculative rewrites burn time and hide the real cause.
 - Say what you changed, why, and what you did not do or are unsure about.
 - If the task itself is ambiguous, ask first; do not guess your way through a big pile.
 
