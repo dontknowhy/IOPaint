@@ -206,6 +206,17 @@ def test_display_preview_composites_translucent_alpha() -> None:
     assert preview != _display_preview_jpeg(arr, None)
 
 
+def test_display_preview_keeps_source_icc_profile() -> None:
+    """预览必须带源 ICC：Adobe RGB 数值按 sRGB 解释会整体发暗。"""
+    arr = np.full((4200, 4200, 3), (140, 120, 98), dtype=np.uint8)
+    icc = b"fake-icc-profile-bytes"
+
+    preview = _display_preview_jpeg(arr, None, infos={"icc_profile": icc})
+    assert preview is not None
+    assert _decode(preview).info.get("icc_profile") == icc
+    assert b"fake-icc-profile-bytes" not in (_display_preview_jpeg(arr, None) or b"")
+
+
 def test_inpaint_accepts_strokes_without_mask(tmp_path: Path) -> None:
     _, client = _client(tmp_path)
     resp = _inpaint(

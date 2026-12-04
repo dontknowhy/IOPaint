@@ -139,6 +139,7 @@ def _display_preview_jpeg(
     rgb: np.ndarray,
     alpha_channel: Optional[np.ndarray],
     force: bool = False,
+    infos: Optional[Dict] = None,
 ) -> Optional[bytes]:
     """返回显示用 JPEG；`force` 时小图也编码，否则只处理超过上限的图。
 
@@ -146,6 +147,11 @@ def _display_preview_jpeg(
     4–16Mi 的不透明 PNG，返回全分辨率 JPEG。只在 revision 可用时调用：
     canonical 像素仍在服务端，/export 与后续编辑都不依赖这份有损字节；
     revision 不可用时继续回全分辨率源格式。
+
+    `infos` 带源图的 ICC profile 时必须透传：解码不做色彩转换，字节仍是源
+    色彩空间的数值，预览若丢掉 profile，浏览器按 sRGB 解释 Adobe RGB 的
+    数值，画面会整体发暗（实测同一张 Adobe RGB JPEG，预览比 /export 暗
+    约 8% 亮度），而 canonical 像素和导出都正常。
     """
     height, width = rgb.shape[:2]
     area = height * width
@@ -174,7 +180,9 @@ def _display_preview_jpeg(
             ).astype(np.uint8)
     if (new_w, new_h) != (width, height):
         arr = cv2.resize(arr, dsize=(new_w, new_h), interpolation=cv2.INTER_AREA)
-    return pil_to_bytes(arr, ext="jpeg", quality=PREVIEW_QUALITY)
+    return pil_to_bytes(
+        arr, ext="jpeg", quality=PREVIEW_QUALITY, infos=infos or {}
+    )
 
 
 def _max_pixels_for_request(request: Optional[Request]) -> Optional[int]:
@@ -990,7 +998,7 @@ class Api:
                 and PREVIEW_FULL_JPEG_MIN_PIXELS <= area <= PREVIEW_MAX_PIXELS
             )
             preview = _display_preview_jpeg(
-                result_rgb, alpha_channel, force=force_full_jpeg
+                result_rgb, alpha_channel, force=force_full_jpeg, infos=infos
             )
 
         if preview is not None:
