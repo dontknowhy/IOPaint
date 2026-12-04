@@ -189,6 +189,18 @@ h1 { font-size: 20px; margin: 0 0 8px; }
   border: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
 .figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px; margin: 12px 0; }
+.flicker { display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  font-size: 13px; margin: 12px 0 0; }
+.flicker button { font: inherit; padding: 4px 12px; border-radius: 6px; cursor: pointer;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  background: transparent; color: inherit; }
+.flicker input[type=range] { width: 120px; vertical-align: middle; }
+.flicker-note { font-family: ui-monospace, monospace; font-size: 15px; min-width: 1.2em; }
+.stage { display: none; margin: 12px 0 0; }
+.stage img { width: 100%; height: auto; display: block; border-radius: 6px;
+  background: #8882; cursor: zoom-in; }
+.card.flickering .figures { display: none; }
+.card.flickering .stage { display: block; }
 figure { margin: 0; }
 figure img { width: 100%; height: auto; display: block; border-radius: 6px;
   background: #8882; cursor: zoom-in; }
@@ -250,6 +262,46 @@ document.querySelectorAll(".choices button").forEach((btn) => {
 });
 paint();
 
+let active = null;
+document.querySelectorAll(".flicker").forEach((box) => {
+  const card = box.closest(".card");
+  const stage = card.querySelector(".stage img");
+  const note = box.querySelector(".flicker-note");
+  const play = box.querySelector(".play");
+  const speed = box.querySelector(".speed");
+  const index = Number(box.dataset.case);
+  const labels = Object.keys(KEYDATA.cases[index].pads);
+  let position = 0;
+  let handle = null;
+  function show() {
+    const label = labels[position % labels.length];
+    stage.src = `images/${String(index).padStart(2, "0")}_${label}.png`;
+    note.textContent = label;
+  }
+  function stop() {
+    clearInterval(handle);
+    handle = null;
+    card.classList.remove("flickering");
+    play.textContent = "⏵ 闪烁对比";
+    if (active === stop) active = null;
+  }
+  function start() {
+    if (active) active();
+    active = stop;
+    position = 0;
+    show();
+    card.classList.add("flickering");
+    play.textContent = "⏸ 停止";
+    handle = setInterval(() => { position += 1; show(); }, Number(speed.value));
+  }
+  play.addEventListener("click", () => (handle ? stop() : start()));
+  speed.addEventListener("input", () => {
+    if (!handle) return;
+    clearInterval(handle);
+    handle = setInterval(() => { position += 1; show(); }, Number(speed.value));
+  });
+});
+
 const lightbox = document.getElementById("lightbox");
 const lightboxImg = lightbox.querySelector("img");
 document.querySelectorAll(".card img").forEach((img) => {
@@ -300,6 +352,15 @@ def write_html(out_dir: Path, cases: List[dict], pads: List[int], key: dict) -> 
             f"<figcaption>{label}</figcaption></figure>"
             for label in LABELS[: len(pads)]
         )
+        flicker = (
+            '<div class="flicker" data-case="%d">'
+            '<button type="button" class="play">⏵ 闪烁对比</button>'
+            '<label>速度 <input type="range" class="speed" min="120" max="800" '
+            'step="20" value="260"></label>'
+            '<span class="flicker-note"></span>'
+            "</div>"
+            '<div class="stage"><img alt="flicker"></div>' % index
+        )
         buttons = "".join(
             f'<button type="button" data-case="{index}" data-choice="{label}">{label}</button>'
             for label in LABELS[: len(pads)]
@@ -314,6 +375,7 @@ def write_html(out_dir: Path, cases: List[dict], pads: List[int], key: dict) -> 
             f'{case["complexity"]:.3f}</span></header>'
             f'<div class="context">{context}</div>'
             f'<div class="figures">{figures}</div>'
+            f"{flicker}"
             f'<div class="choices" data-case="{index}">{buttons}</div>'
             f"</section>"
         )

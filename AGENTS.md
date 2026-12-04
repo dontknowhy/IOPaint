@@ -223,6 +223,10 @@ confirms idle/free VRAM and `CUDA_VISIBLE_DEVICES=<idx>` selects the card.
   `/export`, later edits and plugin/interactive-seg inputs still read canonical pixels, never the preview bytes. A render
   whose bytes are a preview is marked `DisplayImage.preview`, and every fallback that would re-upload render bytes (the
   410 retry, export, plugin input) refuses it with `states.editSessionExpired` instead of creating a downgraded revision.
+  `_display_preview_jpeg(rgb, alpha_channel, force, infos)` must be handed the decoded image's `infos` (it passes
+  `infos` through to `pil_to_bytes`): decoding does not convert colour space, so dropping the ICC profile makes a
+  browser read Adobe RGB numbers as sRGB and the preview goes visibly dark (~8% luminance) while `/export` stays
+  correct. `test_display_preview_keeps_source_icc_profile` guards it.
 
 ## Frontend notes
 
@@ -314,7 +318,8 @@ read it:
   (trigger: preparing a code review session or judging test suite quality).
 - `docs/agents/dynamic-context.md` — `HDStrategy.DYNAMIC`: per-contour pad from mask geometry, ring complexity as a
   logged/tunable score (defaults keep it out of the pad), the seam fallback, `DynamicContextConfig` /
-  `--dynamic-context`, log fields, the `benchmarks/dynamic_context_ab.py` A/B recipe and the ground-truth padding
+  `--dynamic-context`, log fields, `mask_dilate` behaviour, the `benchmarks/dynamic_context_ab.py` A/B recipe, the
+  `benchmarks/blind_padding_eval.py` blind page (with the flicker comparison) and the ground-truth padding
   calibration (trigger: touching `helper/dynamic_context.py`, `_dynamic_context_call`, or measuring dynamic padding).
 - `scripts/README.md` — what each file under `scripts/` does (`check.sh` health gate, `check_types.py`, conda setup,
   conda-pack packaging, the Playwright/JPEG perf probes) and the traps in the vendored leftovers (trigger: running or

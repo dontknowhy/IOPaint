@@ -85,6 +85,32 @@ restores thin structures the mask cut through — on a tight mask over a yellow
 curb edge, the edge was notched at `dilate=0` and continuous at `dilate>=1`.
 This is independent of `hd_strategy`, so Crop users get it too.
 
+A 10px dilation is **not** a repair for the problem samples. On eight images
+flagged in `~/problem-pics.md` (black smear on fur, a grid background collapsing
+into mud, watermark halos), `benchmarks/problem_pics_report.py` ran both dilate
+values at `alpha=0.5`/`high_pad=256`:
+
+| sample | dilate=2 MAE in mask | dilate=10 MAE in mask |
+| --- | --- | --- |
+| 1796379647306 | 3.09 | 5.64 |
+| 1796013632959 | 6.56 | 8.76 |
+| 1796013659476 | 3.96 | 10.04 |
+| 1796379771007 | 4.60 | 8.10 |
+| 1796379896817 | 0.49 | 2.31 |
+| 1796383169898 | 3.70 | 6.17 |
+| 1796390635316 | 7.45 | 21.05 |
+| 1796390788746 | 5.74 | 9.70 |
+
+PSNR against `*_cleanup.png` drops by the same amount, and the visual panels
+show why: 10px eats real fur and background texture that the mask already
+covered, and on 1796013659476 the white/red fur boundary is flattened into a
+smear that is worse than dilate=2. The artifacts come from LaMa's smooth prior
+when the source has no usable colour information behind the mask, not from the
+mask stopping a pixel short, so the default stays at 2. The dilation does move
+complexity around (five of the eight cross into the 256 tier at `dilate=10`,
+two stay at 146–153, one stays at 128), which is why the report prints both
+rows side by side.
+
 ## Configuration
 
 All knobs live in `DynamicContextConfig` (`iopaint/schema.py`), default-off
@@ -95,6 +121,20 @@ partial JSON (`DynamicContextConfig(**data)`, unknown keys error out). The same
 fields can travel in a `/api/v1/inpaint` request (`InpaintRequest.dynamic_context`)
 or in a batch `--config` JSON. `Api._inpaint_blocking` copies the server config
 onto each request, so `--dynamic-context` wins over request-level defaults.
+
+To let complexity raise the pad up to 256px without changing the schema
+defaults, pass a partial JSON with the three relevant fields:
+
+```json
+{"alpha": 0.5, "high_pad": 256, "max_pad": 256}
+```
+
+`max_pad=256` keeps the ceiling equal to `high_pad`; leaving it at 512 lets the
+seam rerun (1.5×) exceed the sizing the ground-truth calibration covers. On the
+eight problem samples this mapping sends five to 256 and leaves two at 146–153
+and one at 128 (`mask_dilate=10` sends the same five to 256 with a different
+split). It changes which window is used, not whether the missing texture can be
+reconstructed — the blind passes below show no preference for the result.
 
 The defaults come from the 39-pair set in `~/下载`: flat backgrounds score
 0.04–0.05, regular texture 0.10–0.21, complex irregular texture 0.33–0.46, which
@@ -185,6 +225,12 @@ decision; a low tier that systematically prefers 256 contradicts the
 ground-truth calibration and warrants re-checking the crop coordinates or the
 sample selection.
 
+Each card also has a `⏵ 闪烁对比` button: it hides the A/B/C grid and cycles one
+full-size stage through the three crops (slider 120–800 ms, default 260),
+labelling the crop currently on screen. Flicking is how a difference that
+survives the side-by-side layout can become noticeable at all. Only one card
+flickers at a time; starting another stops the first.
+
 Two blind passes, same page generator and shuffled A/B/C labels:
 
 - 12 cases (4 per tier): 7 ties; the five non-ties split 128 ×2, 64 ×2, 256 ×1.
@@ -209,6 +255,25 @@ far below `area_ratio_mid=0.05` — so every decision lands on pad 128 and
 `max_pad=512` is never reached. With the default `alpha=0`/`high_pad=128` the
 mapping's reachable range is 128–256 (geometry) or 128 (`force_pad` aside), so
 the ceiling is a guard, not a regime this sample set exercises.
+
+## Problem sample report
+
+`benchmarks/problem_pics_report.py` reads one stem per line from
+`~/problem-pics.md` (text after `#` is the user's symptom note), re-runs each
+case at two `mask_dilate` values with a configurable `alpha`/`high_pad`, and
+writes a persistent HTML report plus one panel per case:
+
+```bash
+conda run -n iopaint python benchmarks/problem_pics_report.py \
+  --out-dir ~/下载/problem-report --margin 60 --max-display 820
+```
+
+Each panel is `source (red = mask) | before (cleanup) | after dilate=2 | after
+dilate=10` cropped around the mask, and the table prints area ratio,
+complexity/tier/pad for both dilations, and the seam score. `report.json` carries
+the same numbers including `psnr_vs_cleanup`, `mae_vs_cleanup_in_mask`,
+`outside_mae` (0.0 for every case — the strategy never touches pixels outside
+the mask), and per-contour seam records.
 
 ## Sample register
 
