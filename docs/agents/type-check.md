@@ -27,21 +27,23 @@ remains runtime-only.
 
 ## Why the whole tree is not checked
 
-The codebase carries substantial pre-existing typing debt: with the gate's own flag set and the pydantic plugin, a
-whole-tree run reports **1577 errors in 94 of 234 files** (`mypy iopaint --disallow-untyped-defs
---check-untyped-defs --no-implicit-optional --ignore-missing-imports`), e.g. `iopaint/schema.py` alone ~10 from
-`@property` decorator stacking. Without the plugin the same run reports 4764, because it misreads pydantic
+The codebase carries substantial pre-existing typing debt (whole-tree figures below are one 2026-12-03 measurement
+with mypy 2.4.0 and the gate's own flags): with the pydantic plugin loaded, a whole-tree run reports **1559 errors in
+96 files** (`mypy iopaint --disallow-untyped-defs --check-untyped-defs --no-implicit-optional
+--ignore-missing-imports`; 248 source files checked), e.g. `iopaint/schema.py` alone 10 — nine of them `prop-decorator`
+from `@property` stacking. Without the plugin the same run reports 7693 errors, because it misreads pydantic
 constructors such as `InpaintRequest()` as missing arguments. A whole-tree or whole-file gate would still be red on
 day one. The gate's diff anchoring is what keeps it honest instead of vacuous: it only forgives errors on lines the
-diff did not touch (a single-file run prints the rest as "pre-existing errors on unchanged lines (ignored)" — 713
+diff did not touch (a single-file run prints the rest as "pre-existing errors on unchanged lines (ignored)" — 701
 for `test_runtime_gaps.py`).
 
 Upstream snapshots (`iopaint/plugins/{basicsr,facexlib,gfpgan,segment_anything,segment_anything2}`,
 `iopaint/plugins/briarmbg2.py`, `iopaint/model/{anytext,power_paint,brushnet}`) are listed under
 `[[tool.mypy.overrides]]` with `ignore_errors = true` in `pyproject.toml`. They are maintained only by namespace
-rewrites and small adaptations, and typing them would mean editing vendored upstream code — they accounted for 2199
-of the 3777 pre-override errors, and a one-parameter tweak to `plugins/segment_anything/build_sam.py` was enough to
-fail the gate on an added line. `exclude` is not a substitute: it only affects directory discovery, and
+rewrites and small adaptations, and typing them would mean editing vendored upstream code — they accounted for 2200 of
+the 3759 pre-override errors (1018 of those plain `no-untyped-def`; the pre-override figure is the same command run
+with a config that loads only the plugin), and a one-parameter tweak to `plugins/segment_anything/build_sam.py` was
+enough to fail the gate on an added line. `exclude` is not a substitute: it only affects directory discovery, and
 `check_types.py` passes changed files explicitly, so an excluded file still reports errors (measured: 2 added-line
 errors with `exclude`, 0 with the override). Project code keeps the full flag set.
 

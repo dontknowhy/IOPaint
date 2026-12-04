@@ -48,18 +48,21 @@ mutmut show <id>              # inspect one survivor
 rm -rf mutants                # scratch dir; safe to delete at any time
 ```
 
-Measured baselines (2026-10, one 8-core machine, both with `-m "not slow"`):
+Measured baselines (both `-m "not slow"`, one 8-core machine; helper.py 2026-10, api.py 2026-12-03):
 
 - `only_mutate = ["iopaint/helper.py"]`: 662 mutants in **70 s** (9.5 mutations/s), 517 killed / 143 survived /
   2 timeout → **78.1 % kill rate — helper.py's score, not a repo-wide number**. Survivors cluster in `adjust_mask`
   (29), `only_keep_largest_contour` (20), `download_model` (14), `gen_frontend_mask` (12) — image-path and
   network-path code where tests assert the happy path only.
-- `only_mutate = ["iopaint/api.py"]` (current target): 1543 mutants in **5 min 03 s** wall (7.12 mutations/s after the
-  baseline), 1345 killed / 198 survived / 0 timeout → **87.2 % kill rate**. Survivors cluster in `api_export` (60),
-  `_media_type_for_ext` (32), `api_run_plugin_gen_mask` (17), `_diffuser_callback` (12), `api_save_image` (11) —
+- `only_mutate = ["iopaint/api.py"]` (current target): 1766 mutants in **~7 min wall** (5 min 44 s mutation phase at
+  5.14 mutations/s; generation 18 s + stats 38 s), 1535 killed / 231 survived / 0 timeout → **86.9 % kill rate**.
+  Survivors cluster in `api_export` (62), `_media_type_for_ext` (32), `api_run_plugin_gen_mask` (17), `_read_media_file`
+  (15), `_diffuser_callback` (12), `api_geninfo` (12), `api_save_image` (11), `_torch_major_minor` (10) —
   export/format and plugin-mask paths, where the suite asserts status codes but not the encoded bytes or the emitted
-  events. The two rates are not comparable across files: each mutant's chance of being killed depends on how much
-  surrounding plumbing the suite happens to touch.
+  events. `_read_media_file`/`api_geninfo` (the media-reference endpoint, added after the 2026-10 baseline) are new
+  survivors: its tests check the response, not that the referenced media actually reaches decode. The two rates are
+  not comparable across files: each mutant's chance of being killed depends on how much surrounding plumbing the suite
+  happens to touch.
 
 One hard-won config constraint and one now-fixed isolation pitfall, both explained in comments
 (`pyproject.toml` / the test file) — do not "simplify" either away:
@@ -79,9 +82,10 @@ One hard-won config constraint and one now-fixed isolation pitfall, both explain
   module dict but rebuilds the classes inside it, so `list_gpus()` returned instances of a *new* `GpuInfo` while the
   test module's top-level import still held the old one; frozen-dataclass `__eq__` compares `other.__class__ is
   self.__class__` first, so two visually identical `GpuInfo(0, "FakeGPU", 0)` compared unequal (measured: putting
-  that test ahead of the rest of the file gave `1 failed, 21 passed`, then `3 passed` after the fix). Normal
-  `pytest` never tripped it because the test sat last in its file; mutmut's set-ordered subsets could put it first,
-  hence the old `--deselect`. The file now carries an autouse `_restore_runtime_module` fixture that snapshots
+  that test ahead of the rest of the file gave `1 failed, 21 passed`, then `3 passed` after the fix — the file then
+  carried 22 tests; 24 as of 2026-12-03). Normal `pytest` never tripped it because the test sat last in its file;
+  mutmut's set-ordered subsets could put it first, hence the old `--deselect`. The file now carries an autouse
+  `_restore_runtime_module` fixture that snapshots
   `iopaint.runtime.__dict__` on setup and writes it back on teardown, so state cannot leak whatever the order, and
   `pyproject.toml` has no deselect any more (re-measured 2026-10 with the helper.py target: `mutmut run` still
   662 mutants / 517 killed / 143 survived / 2 timeout — identical to the baseline above).

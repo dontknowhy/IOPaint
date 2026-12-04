@@ -71,7 +71,7 @@ CPU（两次独立进程的区间，仅作数量级参考）：
 | `preview.25mp.opaque_alpha` | 127–128 ms |
 | `server_config.3x` | 5.5–5.7 ms |
 
-GPU（`IOPAINT_BENCH_GPU=0` → `NVIDIA P104-100 cuda:0 8109MiB sm_61`，torch 2.14.1+cu126）：
+GPU（`IOPAINT_BENCH_GPU=0` → `NVIDIA P104-100 cuda:0 sm_61`，torch 2.14.1+cu126；显存数字是峰值分配/预留，不是卡上空闲量）：
 
 | case | median | 峰值显存（allocated / reserved） |
 | --- | --- | --- |

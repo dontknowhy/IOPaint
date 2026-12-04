@@ -86,8 +86,9 @@ rm -rf iopaint/web_app && cp -r web_app/dist iopaint/web_app
 
 ## Tests
 
-- `pytest -m "not slow" -q` from the repo root is the fast/offline suite (833 passed, ~93s on this box; no weights, no
-  GPU, no frontend build — `test_webui` self-skips when `iopaint/web_app` is absent). `pytest.ini` declares the `slow`
+- `pytest -m "not slow" -q` from the repo root is the fast/offline suite (939 passed / 308 deselected, ~2min on this
+  box; no weights, no GPU, no
+  frontend build — `test_webui` self-skips when `iopaint/web_app` is absent). `pytest.ini` declares the `slow`
   marker; weight-heavy files opt out with a module-level `pytestmark = pytest.mark.slow`, so new test files are never
   missed by hand-maintained lists. Drop that line only if the file is genuinely weightless.
 - `iopaint/tests/conftest.py` exposes a session-scoped `iopaint_server` that spawns `python -m iopaint start --model cv2
@@ -315,6 +316,9 @@ read it:
   logged/tunable score (defaults keep it out of the pad), the seam fallback, `DynamicContextConfig` /
   `--dynamic-context`, log fields, the `benchmarks/dynamic_context_ab.py` A/B recipe and the ground-truth padding
   calibration (trigger: touching `helper/dynamic_context.py`, `_dynamic_context_call`, or measuring dynamic padding).
+- `scripts/README.md` — what each file under `scripts/` does (`check.sh` health gate, `check_types.py`, conda setup,
+  conda-pack packaging, the Playwright/JPEG perf probes) and the traps in the vendored leftovers (trigger: running or
+  editing anything under `scripts/`).
 
 ## Multi-batch agent tasks
 

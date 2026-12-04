@@ -50,7 +50,7 @@ python benchmarks/run.py -k server_config      # 2 tests, ~5s
 
 ## 2. Diffusion schedulers must not be rebuilt per call (fast if stubbed)
 
-- **What**: `DiffusionInpaintModel.set_scheduler` (`iopaint/model/base.py:408`) must reuse `self._scheduler_cache`
+- **What**: `DiffusionInpaintModel.set_scheduler` (`iopaint/model/base.py`) must reuse `self._scheduler_cache`
   keyed by `(sd_sampler, sd_lcm_lora)`; a rebuild per inpaint request is the regression.
 - **How**: unit-level, no HTTP. Construct (or fake) a model with a stub `self.model.scheduler.config` and a stub
   `get_scheduler`; call `set_scheduler` twice with the same `(sd_sampler, lcm_lora)` and assert the stub factory ran
@@ -74,7 +74,8 @@ python benchmarks/run.py -k server_config      # 2 tests, ~5s
 
 ## 4. `--empty-cache-after-inpaint` stays default-off and off the hot path (fast)
 
-- **What**: `empty_cache_after_inpaint` (`iopaint/schema.py:278`, used at `iopaint/api.py:618/804/844`) defaults to
+- **What**: `empty_cache_after_inpaint` (`iopaint/schema.py`, consumed in `iopaint/api.py` by `_inpaint_blocking` and both
+  plugin blocking helpers) defaults to
   `False`, and when off the request path must not call `torch.cuda.empty_cache` at all.
 - **How**: two assertions in one fast test: (a) `ApiConfig().empty_cache_after_inpaint is False` — the default-drift
   guard; (b) monkeypatch `torch.cuda.empty_cache` with a raising stub, run one cv2 inpaint through the in-process

@@ -174,8 +174,8 @@ live in localStorage and "submit" reveals the mapping and downloads
 
 ```bash
 conda run -n iopaint python benchmarks/blind_padding_eval.py \
-  --sample-dir ~/下载 --per-tier 4
-# open ~/下载/blind-eval/index.html
+  --sample-dir <sample-dir> --per-tier 4
+# open <sample-dir>/blind-eval/index.html
 ```
 
 Output defaults to `<sample-dir>/blind-eval` rather than `/tmp`, so the images
