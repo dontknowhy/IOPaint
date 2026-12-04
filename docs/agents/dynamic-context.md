@@ -136,23 +136,25 @@ and one at 128 (`mask_dilate=10` sends the same five to 256 with a different
 split). It changes which window is used, not whether the missing texture can be
 reconstructed — the blind passes below show no preference for the result.
 
-The defaults come from the 39-pair set in `~/下载`: flat backgrounds score
-0.04–0.05, regular texture 0.10–0.21, complex irregular texture 0.33–0.46, which
-is why `complexity_low=0.2`, `complexity_high=0.45` and `match_dist_ref=0.002`
-(the comment next to each field records the band). Those samples carry complete
-masks and acceptable existing output, so they are a smoke and regression
-baseline — they are not hard negatives and do not prove that 128px is enough
-anywhere; see "Sample register" below before treating the thresholds as
-validated. What they do pin down is that raising the pad does not help: see
-"Ground-truth padding calibration".
+The defaults come from the 39-pair set that was in `~/下载` when they were
+measured: flat backgrounds scored 0.04–0.05, regular texture 0.10–0.21, complex
+irregular texture 0.33–0.46, which is why `complexity_low=0.2`,
+`complexity_high=0.45` and `match_dist_ref=0.002` (the comment next to each field
+records the band). The 31 pairs there now land in 0.047–0.190 (low), 0.206–0.407
+(mid) and 0.515–0.796 (high), so the two thresholds still fall in the gaps. Those
+samples carry complete masks and acceptable existing output, so they are a smoke
+and regression baseline — they are not hard negatives and do not prove that
+128px is enough anywhere; see "Sample register" below before treating the
+thresholds as validated. What they do pin down is that raising the pad does not
+help: see "Ground-truth padding calibration".
 
 ## Ground-truth padding calibration
 
 `*_cleanup.png` cannot judge padding because the reference itself is the old
 `margin=128` Crop output. The calibration masks 64/96/128/160px boxes on clean
 image regions away from the user's mask and scores the result against the
-original pixels, which are a real ground truth. On the 39 pairs in `~/下载`
-(156 boxes, pads 128/192/256):
+original pixels, which are a real ground truth. On the 39 pairs that were in
+`~/下载` when it ran (156 boxes, pads 128/192/256):
 
 | pad | mean PSNR | mean Δ vs 128 | median time |
 | --- | --- | --- | --- |
@@ -184,8 +186,9 @@ measures similarity to that reference — a larger pad legitimately scores lower
 Read mask MAE, `seam_score`, and wall time together; do not treat the cleanup as
 ground truth.
 
-Measured on the 10 sample pairs (P104-100, LaMa, 3 rounds, outside-mask MAE 0.0
-for every row):
+Measured on the original ten sample pairs (P104-100, LaMa, 3 rounds, outside-mask
+MAE 0.0 for every row; that set has since been replaced and the numbers are kept
+as the record of the first pass):
 
 - At the current default every contour uses the geometry pad (128 for all ten)
   and matches `pad128` bit-for-bit. With the pre-calibration `alpha=0.5` the
@@ -231,30 +234,39 @@ labelling the crop currently on screen. Flicking is how a difference that
 survives the side-by-side layout can become noticeable at all. Only one card
 flickers at a time; starting another stops the first.
 
-Two blind passes, same page generator and shuffled A/B/C labels:
+Three blind passes, same page generator and shuffled A/B/C labels:
 
 - 12 cases (4 per tier): 7 ties; the five non-ties split 128 ×2, 64 ×2, 256 ×1.
   The high tier picked 128, 64, 64 and one tie.
 - 20 cases (8 low, 8 mid, 4 high): 4 ties; picks split 64 ×5, 128 ×5, 256 ×6.
   Per tier: low 256 ×4 / 128 ×2 / 2 ties, mid 128 ×3 / 64 ×2 / 256 ×1 / 2 ties,
   high 64 ×3 / 256 ×1.
+- 19 cases (5 low, 8 mid, 6 high) drawn from the 31 masked pairs in `~/下载`
+  after the sample set was replaced; the page added the flicker button. 6 ties;
+  picks split 64 ×5, 128 ×5, 256 ×3. Per tier: low 64 ×1 / 128 ×1 / 3 ties, mid
+  64 ×3 / 128 ×2 / 256 ×2 / 1 tie, high 64 ×1 / 128 ×2 / 256 ×1 / 2 ties.
 
-Ten samples appeared in both passes; seven kept the same judgement after the
-labels were reshuffled. Combined, the 21 non-ties are 64 ×7, 128 ×7, 256 ×7.
-Neither pass shows a direction, including the high tier that the original
-expectation said should prefer 256, so the default stays geometry-only and the
-blind preference is recorded as evidence against raising padding rather than as
-a search for a numeric best. The larger second-round display raised the ties
-from 7/12 to 4/20, i.e. differences became visible without becoming preferable.
+Across the passes, 34 non-ties are 64 ×12, 128 ×12, 256 ×10. Ten samples
+appeared in two passes early on and seven kept the same judgement after the
+labels were reshuffled. No pass shows a direction, including the high tier that
+the original expectation said should prefer 256 — in the third pass the two
+cases with the largest inside-mask spread (6.63 and 7.58 mean abs) picked 256
+once and tie once. The default therefore stays geometry-only and the blind
+preference is recorded as evidence against raising padding rather than as a
+search for a numeric best. Display size matters more than the crop: the second
+round's larger images cut ties from 7/12 to 4/20 without creating a preference,
+and the flicker button in the third round did not reduce ties further (6/19).
 
 A second ground-truth pass over the same 156-box scheme adds pad 384: mean PSNR
 128/256/384 = 30.04/30.07/29.99 dB, per-box wins (0.05 dB deadband) 57/38/33
-with 28 ties. 384 recovers nothing 256 missed. On the 39 sample pairs the
-geometry term never leaves `base_pad` — the largest mask is 1.23% of the image,
-far below `area_ratio_mid=0.05` — so every decision lands on pad 128 and
-`max_pad=512` is never reached. With the default `alpha=0`/`high_pad=128` the
-mapping's reachable range is 128–256 (geometry) or 128 (`force_pad` aside), so
-the ceiling is a guard, not a regime this sample set exercises.
+with 28 ties. 384 recovers nothing 256 missed. On the 39 sample pairs that pass
+covered, the geometry term never leaves `base_pad` — the largest mask is 1.23% of
+the image, far below `area_ratio_mid=0.05` — so every decision lands on pad 128
+and `max_pad=512` is never reached. The replaced 31-pair set behaves the same
+(largest mask 1.40%, all 31 decisions at 128). With the default
+`alpha=0`/`high_pad=128` the mapping's reachable range is 128–256 (geometry) or
+128 (`force_pad` aside), so the ceiling is a guard, not a regime this sample set
+exercises.
 
 ## Problem sample report
 
@@ -277,27 +289,55 @@ the mask), and per-contour seam records.
 
 ## Sample register
 
-The original ten pairs now live in `~/下载` together with 29 later samples; the
-old `~/下载/sample` directory is gone. They are tagged below with the decision
-they produce at the default config (`complexity`/`tier` from
-`decide_context`). Purpose: **smoke + regression** — rerun this set after
-changing the window logic and confirm the same tier/pad and a non-regressing
-mask MAE. They are not used to prove a padding tier is correct; hard negatives
-(complex irregular texture, soft-edged watermarks, text/face/hair, oversized
-masks) still need to be collected and labelled by hand.
+The original ten pairs were replaced; the old `~/下载/sample` directory is gone
+and `~/下载` now holds 31 masked pairs (plus a few unmasked photos and the
+user's own `*_cleanup.png`). Scored with `decide_context` at the default config
+on the `mask_dilate=2` mask, they span 0.047–0.796 and split 7 low / 18 mid /
+6 high, i.e. the default thresholds see all three tiers on real input even
+though every one of them still lands on pad 128 (the largest mask is 1.23% of
+the image, far under `area_ratio_mid=0.05`).
 
-| sample | complexity | tier | dynamic pad |
+Purpose: **smoke + regression** — rerun after changing the window logic and
+confirm the same tier and a non-regressing mask MAE. They are not used to prove
+a padding tier is correct; hard negatives (complex irregular texture,
+soft-edged watermarks, text/face/hair, oversized masks) still need to be
+collected and labelled by hand. Three of them (1796013632959, 1796390635316,
+1796390788746) are in `~/problem-pics.md` and fail for a reason padding cannot
+fix: LaMa smears the fur or the surface behind a semi-transparent sticker.
+
+| sample | size | complexity | tier |
 | --- | --- | --- | --- |
-| 1795844961117 | 0.044 | low | 128 |
-| 1795844968287 | 0.155 | low | 128 |
-| IMG_1795323707458 | 0.216 | mid | 128 |
-| IMG_1795323709948 | 0.401 | mid | 128 |
-| IMG_1795323726814 | 0.462 | high | 128 |
-| IMG_1795581643857 | 0.199 | low | 128 |
-| IMG_1795581645791 | 0.097 | low | 128 |
-| IMG_1795581648670 | 0.051 | low | 128 |
-| IMG_1795668069831 | 0.211 | mid | 128 |
-| IMG_1795705772731 | 0.329–0.411 (5 contours) | mid | 128 |
+| 1796379640052 | 1620×1080 | 0.047 | low |
+| IMG_1796186081938 | 4000×2668 | 0.124 | low |
+| 1796013611316 | 1080×1440 | 0.144 | low |
+| 1796380075617 | 6000×3376 | 0.147 | low |
+| IMG_1796186079485 | 4000×3000 | 0.152 | low |
+| 1796359679410 | 4672×7008 | 0.185 | low |
+| 1796379896817 | 1621×1080 | 0.190 | low |
+| 1796390637465 | 1620×1080 | 0.206 | mid |
+| 1796013650875 | 1495×1080 | 0.213 | mid |
+| IMG_1796186042237 | 6000×3376 | 0.213 | mid |
+| 1796013619077 | 1080×1765 | 0.215 | mid |
+| IMG_1796358951940 | 8377×5585 | 0.222 | mid |
+| 1796379673015 | 3732×5999 | 0.245 | mid |
+| 1796380394793 | 5247×7871 | 0.245 | mid |
+| IMG_1796359239859 | 4000×6000 | 0.315 | mid |
+| 1796359453739 | 4672×7008 | 0.326 | mid |
+| 1796379771007 | 7008×4672 | 0.347 | mid |
+| IMG_1796358944972 | 1500×2250 | 0.352 | mid |
+| 1796359464370 | 4240×2832 | 0.353 | mid |
+| IMG_1796297486303 | 4000×5328 | 0.386 | mid |
+| 1796013609488 | 1080×1440 | 0.392 | mid |
+| 1796383169898 | 8256×5504 | 0.392 | mid |
+| 1796379647306 | 1080×1620 | 0.393 | mid |
+| 1796013659476 | 1080×1620 | 0.395 | mid |
+| IMG_1796379527068 | 4962×7443 | 0.407 | mid |
+| 1796359476989 | 1080×1620 | 0.515 | high |
+| 1796013613467 | 1080×1441 | 0.516 | high |
+| 1796013632959 | 1439×1080 | 0.558 | high |
+| 1796390788746 | 4672×6224 | 0.561 | high |
+| 1796390635316 | 1080×1620 | 0.723 | high |
+| 1796359441585 | 4672×7008 | 0.796 | high |
 
 ## Pitfalls
 
