@@ -287,6 +287,57 @@ the same numbers including `psnr_vs_cleanup`, `mae_vs_cleanup_in_mask`,
 `outside_mae` (0.0 for every case — the strategy never touches pixels outside
 the mask), and per-contour seam records.
 
+## Detail transfer (measured, not wired)
+
+A bigger window does not restore what LaMa cannot see. `benchmarks/detail_transfer.py`
+tests the follow-up idea directly: keep LaMa's colour and borrow only the
+high-frequency residual. Each hole block is matched to a ring block by its
+low-frequency signature on a 4× thumbnail (so a borrowed patch has roughly the
+right colour), then that donor's high-pass residual (`patch - GaussianBlur`) is
+accumulated through a Hanning window, `gain`-scaled, capped at `max_amp`, and
+added to the LaMa result. Nothing under `iopaint/` imports it.
+
+Self-supervised boxes (real content hidden, original pixels as GT, pad 96,
+`gain=2 block=16 sigma=1.2 max_amp=120 donor_margin=24`, 15 boxes over five
+samples): high-pass std 10.37 (LaMa) → 12.62 against 13.28 GT, gradient energy
+68.07 → 79.26 against 89.33 GT, PSNR −0.22 dB. The PSNR loss is the expected
+cost — PSNR rewards the smoothed answer — and it also means the metric cannot
+choose the parameters: per box PSNR is always down (−0.04 to −0.62 dB) while
+high-pass energy rises from 0.72× to 0.95× GT.
+
+The `gain`/`block` sweep (`hp_ratio` vs GT / ΔPSNR) shows where it overshoots:
+1.0/16 → 0.82/−0.11, 1.5/16 → 0.92/−0.20, 2.5/16 → 1.14/−0.42, 2.5/24 →
+1.16/−0.54, 4.0/24 → 1.52/−1.01, 2.5/32 → 1.15/−0.62. Past roughly 1.15× GT the
+borrowed structure reads as artefacts. `donor_margin` walks the donor block away
+from the mask (erode the known area, require the whole donor block inside it):
+margin 24 at `gain=3` matches margin 0 at `gain=2` (1.07 vs 1.03, −0.31 vs
+−0.30 dB), so it changes which pixels are borrowed more than it changes cost.
+
+Visual check on the problem samples (mask dilated 5×5, crops around the
+watermark zoomed with nearest-neighbour): the wire mesh of 1796013632959
+recovers its lines at `gain` 1.0–2.0 and does not redraw the watermark glyphs;
+dense fur (1796013659476, 1796390635316) gains visible strands but picks up a
+few donor-coloured specks at `gain ≥ 2` that `donor_margin=24` only partly
+removes; grass over a defocused background (1796379771007) turns into vertical
+streaks; fur LaMa already renders well (1796390788746) just becomes
+over-sharpened. The requirement is "the ring holds real structure to borrow",
+and `ring_coherence` — the structure-tensor coherence of the ring, 0.66–0.76 on
+the three cases that benefit and 0.51–0.55 on the two that do not — does not
+predict it on the self-supervised boxes (`corr(coherence, ΔPSNR) = −0.04`; gating
+at 0.60 keeps 9/15 boxes and makes the mean ΔPSNR worse, −0.26 vs −0.23 dB).
+Without a switch that survives that test, the transform stays out of the
+inference path: enabling it on every hole would sharpen the samples where the
+hole is genuinely flat background.
+
+Cost is the other blocker, and it is in the matching, not the transfer:
+`match_offsets` builds one `holes × ring` distance matrix and the proximity
+penalty broadcasts two float32 temporaries over it — 2224 × 452128 took 10.9 s
+of a 16.0 s match on 1796390788746 (141512-pixel hole). `max_ring` (default
+8192, a uniform sample of ring candidates) cuts that match to 0.27 s with
+ΔPSNR moving only −0.006 → −0.025 and high-pass energy rising; small masks are
+unaffected (23450-pixel hole: 0.116 s → 0.040 s). The transfer itself is
+0.04–0.68 s depending on block count.
+
 ## Sample register
 
 The original ten pairs were replaced; the old `~/下载/sample` directory is gone

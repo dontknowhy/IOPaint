@@ -319,8 +319,9 @@ read it:
 - `docs/agents/dynamic-context.md` — `HDStrategy.DYNAMIC`: per-contour pad from mask geometry, ring complexity as a
   logged/tunable score (defaults keep it out of the pad), the seam fallback, `DynamicContextConfig` /
   `--dynamic-context`, log fields, `mask_dilate` behaviour, the `benchmarks/dynamic_context_ab.py` A/B recipe, the
-  `benchmarks/blind_padding_eval.py` blind page (with the flicker comparison) and the ground-truth padding
-  calibration (trigger: touching `helper/dynamic_context.py`, `_dynamic_context_call`, or measuring dynamic padding).
+  `benchmarks/blind_padding_eval.py` blind page (with the flicker comparison), the ground-truth padding
+  calibration, and the measured (unwired) `benchmarks/detail_transfer.py` experiment
+  (trigger: touching `helper/dynamic_context.py`, `_dynamic_context_call`, or measuring dynamic padding).
 - `scripts/README.md` — what each file under `scripts/` does (`check.sh` health gate, `check_types.py`, conda setup,
   conda-pack packaging, the Playwright/JPEG perf probes) and the traps in the vendored leftovers (trigger: running or
   editing anything under `scripts/`).
