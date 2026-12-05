@@ -5,6 +5,7 @@ INSTRUCT_PIX2PIX_NAME = "timbrooks/instruct-pix2pix"
 KANDINSKY22_NAME = "kandinsky-community/kandinsky-2-2-decoder-inpaint"
 POWERPAINT_NAME = "Sanster/PowerPaint-V1-stable-diffusion-inpainting"
 ANYTEXT_NAME = "Sanster/AnyText"
+MOEBIUS_NAME = "hustvl/Moebius"
 
 DIFFUSERS_SD_CLASS_NAME = "StableDiffusionPipeline"
 DIFFUSERS_SD_INPAINT_CLASS_NAME = "StableDiffusionInpaintPipeline"
@@ -22,7 +23,7 @@ MPS_UNSUPPORT_MODELS = [
 ]
 
 DEFAULT_MODEL = "lama"
-AVAILABLE_MODELS = ["lama", "ldm", "zits", "mat", "fcf", "manga", "cv2", "migan"]
+AVAILABLE_MODELS = ["lama", "ldm", "zits", "mat", "fcf", "manga", "cv2", "migan", MOEBIUS_NAME]
 DIFFUSION_MODELS = [
     "runwayml/stable-diffusion-inpainting",
     "Uminosachi/realisticVisionV51_v51VAE-inpainting",

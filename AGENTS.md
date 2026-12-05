@@ -86,11 +86,12 @@ rm -rf iopaint/web_app && cp -r web_app/dist iopaint/web_app
 
 ## Tests
 
-- `pytest -m "not slow" -q` from the repo root is the fast/offline suite (939 passed / 308 deselected, ~2min on this
+- `pytest -m "not slow" -q` from the repo root is the fast/offline suite (943 passed / 316 deselected, ~2min on this
   box; no weights, no GPU, no
   frontend build — `test_webui` self-skips when `iopaint/web_app` is absent). `pytest.ini` declares the `slow`
   marker; weight-heavy files opt out with a module-level `pytestmark = pytest.mark.slow`, so new test files are never
-  missed by hand-maintained lists. Drop that line only if the file is genuinely weightless.
+  missed by hand-maintained lists. Drop that line only if the file is genuinely weightless, or mark the individual
+  weightless cases instead when one file holds both (`test_moebius.py`'s two `_cudnn_disabled` cases).
 - `iopaint/tests/conftest.py` exposes a session-scoped `iopaint_server` that spawns `python -m iopaint start --model cv2
   --device cpu` on a **free port** (`bind(("", 0))`, never 8080) and polls until it accepts connections. It also pins
   `IOPAINT_LOCALE=en` before any test module imports, so a test asserting non-English CLI text must set the env var
@@ -155,6 +156,17 @@ confirms idle/free VRAM and `CUDA_VISIBLE_DEVICES=<idx>` selects the card.
   ground-truth calibration found no measurable gain from 192/256 over 128. It re-runs once at 1.5× padding when the paste
   seam scores above `seam_ratio` and the band gradient clears `seam_min_grad`; only mask ± `paste_feather` is copied back.
   `--dynamic-context path.json` overrides `DynamicContextConfig`; the A/B recipe is docs/agents/dynamic-context.md.
+- `Moebius` (`hustvl/Moebius`) is an erase-type latent-diffusion model with no text encoder: its condition is the
+  image + mask, fed as a 9-channel latent (noisy latent, mask, masked-image latent) through a vendored 0.23B student
+  UNet (`iopaint/model/moebius/`, weights `pretrained/diffusion_pytorch_model.bin` + the `PixelHacker` VAE; `timm` and
+  `einops` are direct deps only for that vendored code). Steps/CFG/strength are fixed at the upstream 20/2.5/0.99
+  instead of `config.sd_steps`, since the model was trained at 512² for 20 steps. Its λ self-attention recovers `h`/`w`
+  with `int(x.shape[1] ** 0.5)`, so `forward` itself scales the long side to 512 and replicates the short side up to a
+  square — a non-square input reaching the UNet is an `EinopsError`. The 20-step loop runs under
+  `_cudnn_disabled()`: `iopaint/__init__.py` pins `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT=1`, and this UNet touches far more
+  convolution configs than that cache holds, so each miss re-picks an algorithm (0.33 → 3.1 s per step at 64² latent,
+  20 steps ≈ 60 s vs 7 s). The flag is restored after the loop and the VAE keeps cuDNN, so peak VRAM stays ~2 GB
+  instead of the ~4 GB that disabling cuDNN globally costs.
 - `LaMa`/`AnimeLaMa` replace the traced module with `helper/lama_graph.py:build_lama_replay`, which calls the same 36
   generator children in the same order as a plain `nn.Module` — the only way to change a traced step: the final 7x7 conv
   runs as `conv2d(padding=3)` cropped back (16.6 → 10.2 ms at 512², interior pixels bit-identical) and the three

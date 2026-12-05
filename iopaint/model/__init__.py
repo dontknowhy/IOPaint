@@ -8,6 +8,7 @@ from .ldm import LDM
 from .manga import Manga
 from .mat import MAT
 from .mi_gan import MIGAN
+from .moebius import Moebius
 from .opencv2 import OpenCV2
 from .paint_by_example import PaintByExample
 from .power_paint.power_paint import PowerPaint
@@ -25,6 +26,7 @@ models = {
     OpenCV2.name: OpenCV2,
     Manga.name: Manga,
     MIGAN.name: MIGAN,
+    Moebius.name: Moebius,
     SD15.name: SD15,
     Anything4.name: Anything4,
     RealisticVision14.name: RealisticVision14,

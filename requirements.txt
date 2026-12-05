@@ -32,3 +32,7 @@ gradio==5.50.0
 typer-config==1.4.0
 
 Pillow>=10.0.0 # for AnyText
+# vendored 的 Moebius 学生 UNet 直接 import 这两个包；controlnet-aux 会间接带进来，
+# 但直接依赖写成显式，免得上游哪天松掉导致 ImportError
+timm==1.0.30
+einops==0.8.2

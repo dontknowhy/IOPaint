@@ -35,6 +35,11 @@ module = [
     "iopaint.model.power_paint.*",
     "iopaint.model.brushnet",
     "iopaint.model.brushnet.*",
+    "iopaint.model.moebius.layers",
+    "iopaint.model.moebius.layers.*",
+    "iopaint.model.moebius.unet_lambda_prune_lite",
+    "iopaint.model.moebius.unet_lambda_dwconv_blocks",
+    "iopaint.model.moebius.utils",
 ]
 ignore_errors = true
 
