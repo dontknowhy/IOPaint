@@ -25,6 +25,10 @@ import numpy as np
 
 FEATURE = 3  # side of the low-frequency signature patch, in thumbnail pixels
 BLOCK = 16  # side of the full-resolution block whose residual is transferred
+# Distance at which the proximity term stops growing; past it every far donor
+# carries the same penalty, which is what lets the global pass rank them on
+# feature distance alone.
+PENALTY_RADIUS = 30.0
 
 
 def thumbnail(image: np.ndarray, scale: int) -> np.ndarray:
@@ -69,24 +73,28 @@ def match_offsets(
     ring_width: int = 24,
     stride: int = 2,
     proximity_penalty: float = 8.0,
-    max_ring: int = 8192,
+    coarse: int = 8192,
 ) -> List[Tuple[int, int, int, int]]:
     """Match every hole block to a ring block at the same thumbnail scale.
 
     `base` is the inpainted image (only its low frequencies are used); returns
-    (hole_y, hole_x, src_y, src_x) in thumbnail coordinates. `max_ring` thins the
-    ring candidates to a uniform sample: the distance matrix is
-    `holes x ring`, and a 141k-pixel hole against a 452k-pixel ring spends most
-    of its time on the proximity term rather than on matching.
+    (hole_y, hole_x, src_y, src_x) in thumbnail coordinates.
+
+    A single `holes x ring` distance matrix costs 16 s on a 141k-pixel hole
+    against a 452k-pixel ring, almost all of it in the proximity term. That term
+    saturates at `PENALTY_RADIUS`, so far donors all carry the same constant and
+    ranking among them is pure feature distance. Matching therefore runs in two
+    passes: a feature-only argmin over `coarse` evenly thinned ring points, then
+    an exact distance (feature + proximity) over the ring points within the
+    saturation radius of each hole. Holes sharing a grid cell share that
+    candidate set and are solved as one matrix.
     """
     small = thumbnail(base, scale).astype(np.float32)
     mask_small = thumbnail(mask, scale)
     hole_y, hole_x, ring_y, ring_x = ring_and_hole(mask_small, ring_width, stride)
-    if not hole_y.size or not ring_y.size:
+    holes = len(hole_y)
+    if not holes or not len(ring_y):
         return []
-    if max_ring and len(ring_y) > max_ring:
-        keep = np.linspace(0, len(ring_y) - 1, max_ring).astype(np.int64)
-        ring_y, ring_x = ring_y[keep], ring_x[keep]
 
     ring_feat = gather(small, ring_y, ring_x, feature)
     hole_feat = gather(small, hole_y, hole_x, feature)
@@ -94,26 +102,84 @@ def match_offsets(
     ring_feat -= ring_feat.mean(axis=1, keepdims=True)
     hole_feat -= hole_feat.mean(axis=1, keepdims=True)
 
-    dist = (
-        (hole_feat**2).sum(axis=1)[:, None]
-        + (ring_feat**2).sum(axis=1)[None, :]
-        - 2.0 * hole_feat @ ring_feat.T
-    )
-    # A donor a couple of pixels across the boundary is the same object
-    # continuing; copying it smears the edge instead of adding texture.
-    dy = (hole_y[:, None] - ring_y[None, :]).astype(np.float32)
-    dx = (hole_x[:, None] - ring_x[None, :]).astype(np.float32)
-    penalty = dy * dy
-    penalty += dx * dx
-    np.minimum(penalty, 900.0, out=penalty)
-    penalty *= proximity_penalty
-    dist += penalty
+    # pass 1: feature distance against a uniform sample of the ring
+    keep = np.arange(len(ring_y))
+    if coarse and len(ring_y) > coarse:
+        keep = np.linspace(0, len(ring_y) - 1, coarse).astype(np.int64)
+    sample_feat = ring_feat[keep]
+    sample_sq = (sample_feat**2).sum(axis=1)[None, :]
+    hole_sq = (hole_feat**2).sum(axis=1)[:, None]
+    rows = np.arange(holes)
+    best = np.zeros(holes, np.int64)
+    best_dist = np.full(holes, np.inf, np.float32)
+    for start in range(0, len(keep), 4096):
+        block = sample_feat[start : start + 4096]
+        d = hole_sq + sample_sq[:, start : start + 4096] - 2.0 * hole_feat @ block.T
+        pick = d.argmin(axis=1)
+        val = d[rows, pick]
+        take = val < best_dist
+        best_dist = np.where(take, val, best_dist)
+        best = np.where(take, keep[pick + start], best)
 
-    best = dist.argmin(axis=1)
+    # pass 2: exact distance inside the radius where the penalty still varies
+    far_total = best_dist + penalty_of(
+        hole_y, hole_x, ring_y[best], ring_x[best], proximity_penalty
+    )
+    chosen = best.copy()
+    radius = int(PENALTY_RADIUS)
+    cells: Dict[Tuple[int, int], List[int]] = {}
+    for i in range(len(ring_y)):
+        cells.setdefault((int(ring_y[i]) // radius, int(ring_x[i]) // radius), []).append(i)
+    groups: Dict[Tuple[int, int], List[int]] = {}
+    for n in range(holes):
+        groups.setdefault((int(hole_y[n]) // radius, int(hole_x[n]) // radius), []).append(n)
+
+    for (cy, cx), members in groups.items():
+        near: List[int] = []
+        for gy in (cy - 1, cy, cy + 1):
+            for gx in (cx - 1, cx, cx + 1):
+                near.extend(cells.get((gy, gx), ()))
+        if not near:
+            continue
+        near = np.asarray(near, np.int64)
+        rows = np.asarray(members, np.int64)
+        cand = ring_feat[near]
+        d = (
+            (hole_feat[rows] ** 2).sum(axis=1)[:, None]
+            + (cand**2).sum(axis=1)[None, :]
+            - 2.0 * hole_feat[rows] @ cand.T
+        )
+        d += penalty_of(
+            hole_y[rows][:, None],
+            hole_x[rows][:, None],
+            ring_y[near][None, :],
+            ring_x[near][None, :],
+            proximity_penalty,
+        )
+        pick = d.argmin(axis=1)
+        local = np.arange(len(rows))
+        wins = d[local, pick] < far_total[rows]
+        chosen[rows[wins]] = near[pick[wins]]
+
     return [
         (int(hy), int(hx), int(ring_y[b]), int(ring_x[b]))
-        for hy, hx, b in zip(hole_y, hole_x, best)
+        for hy, hx, b in zip(hole_y, hole_x, chosen)
     ]
+
+
+def penalty_of(hole_y, hole_x, ring_y, ring_x, proximity_penalty: float) -> np.ndarray:
+    """Donor distance cost, saturated at `PENALTY_RADIUS`.
+
+    A donor a couple of pixels across the boundary is the same object
+    continuing; copying it smears the edge instead of adding texture.
+    """
+    dy = (hole_y - ring_y).astype(np.float32)
+    dx = (hole_x - ring_x).astype(np.float32)
+    penalty = dy * dy
+    penalty += dx * dx
+    np.minimum(penalty, PENALTY_RADIUS * PENALTY_RADIUS, out=penalty)
+    penalty *= proximity_penalty
+    return penalty
 
 
 def transfer(
@@ -348,10 +414,10 @@ def main() -> int:
     parser.add_argument("--gain", type=float, default=1.0)
     parser.add_argument("--donor-margin", type=int, default=0)
     parser.add_argument(
-        "--max-ring",
+        "--coarse",
         type=int,
         default=8192,
-        help="uniform sample of ring candidates; 0 keeps every ring pixel",
+        help="ring points in the feature-only pass; 0 samples the whole ring",
     )
     parser.add_argument(
         "--min-coherence",

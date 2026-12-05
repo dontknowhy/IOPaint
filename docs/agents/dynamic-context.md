@@ -298,12 +298,12 @@ accumulated through a Hanning window, `gain`-scaled, capped at `max_amp`, and
 added to the LaMa result. Nothing under `iopaint/` imports it.
 
 Self-supervised boxes (real content hidden, original pixels as GT, pad 96,
-`gain=2 block=16 sigma=1.2 max_amp=120 donor_margin=24`, 15 boxes over five
-samples): high-pass std 10.37 (LaMa) → 12.62 against 13.28 GT, gradient energy
-68.07 → 79.26 against 89.33 GT, PSNR −0.22 dB. The PSNR loss is the expected
+`gain=2 block=16 sigma=1.2 max_amp=120 donor_margin=24`, 18 boxes over six
+samples): high-pass std 9.69 (LaMa) → 11.48 against 12.24 GT, gradient energy
+64.59 → 72.35 against 83.25 GT, PSNR −0.20 dB. The PSNR loss is the expected
 cost — PSNR rewards the smoothed answer — and it also means the metric cannot
-choose the parameters: per box PSNR is always down (−0.04 to −0.62 dB) while
-high-pass energy rises from 0.72× to 0.95× GT.
+choose the parameters: per box PSNR is always down (−0.05 to −0.65 dB) while
+high-pass energy rises from 0.79× to 0.94× GT.
 
 The `gain`/`block` sweep (`hp_ratio` vs GT / ΔPSNR) shows where it overshoots:
 1.0/16 → 0.82/−0.11, 1.5/16 → 0.92/−0.20, 2.5/16 → 1.14/−0.42, 2.5/24 →
@@ -332,11 +332,23 @@ hole is genuinely flat background.
 Cost is the other blocker, and it is in the matching, not the transfer:
 `match_offsets` builds one `holes × ring` distance matrix and the proximity
 penalty broadcasts two float32 temporaries over it — 2224 × 452128 took 10.9 s
-of a 16.0 s match on 1796390788746 (141512-pixel hole). `max_ring` (default
-8192, a uniform sample of ring candidates) cuts that match to 0.27 s with
-ΔPSNR moving only −0.006 → −0.025 and high-pass energy rising; small masks are
-unaffected (23450-pixel hole: 0.116 s → 0.040 s). The transfer itself is
-0.04–0.68 s depending on block count.
+of a 16.0 s match on 1796390788746 (141512-pixel hole). The penalty saturates at
+`PENALTY_RADIUS` (30 thumbnail pixels), so past that radius every donor carries
+the same constant and ranking among them is pure feature distance. Matching
+runs in two passes instead: a feature-only argmin over `coarse` (default 8192)
+evenly thinned ring points, then an exact feature + proximity distance over the
+ring points within the saturation radius of each hole, with holes sharing a grid
+cell solved as one matrix. On the same sample that is 18.35 s → 0.43 s (42×) with
+1982/2224 donors identical and 0.07% of pixels differing; 1796379771007 goes
+7.60 s → 0.42 s (18×), small masks are unaffected (0.12 s → 0.05 s).
+
+The transfer itself is 0.04–0.68 s depending on block count.
+
+High-pass energy cannot grade that trade: shuffled donors (same hole positions,
+random ring coordinates) reach 10.93 against the dense optimum's 9.21 on
+1796390788746 and 10.14 against 7.62 on 1796013659476 — borrowing arbitrary
+texture raises the statistic more than borrowing matching texture. Agreement
+with the dense choice, not `hp`, is what the two-pass matcher is checked against.
 
 ## Sample register
 
