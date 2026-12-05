@@ -89,6 +89,13 @@ def _ddim_scheduler() -> Any:
     )
 
 
+def _denoise_timesteps(scheduler: Any, steps: int) -> Any:
+    """strength=0.99 → 丢掉第一个 timestep，返回真正要跑的 DDIM 步。"""
+    init_timestep = min(int(steps * STRENGTH), steps)
+    t_start = max(steps - init_timestep, 0)
+    return scheduler.timesteps[t_start * scheduler.order :]
+
+
 class Moebius(InpaintModel):
     name = MOEBIUS_NAME
     is_erase_model = True
@@ -236,10 +243,11 @@ class Moebius(InpaintModel):
         latent_h, latent_w = latents.shape[-2:]
         mask_latents = F.interpolate(mask_t.unsqueeze(0).unsqueeze(0), size=(latent_h, latent_w))
 
-        self.scheduler.set_timesteps(num_inference_steps=NUM_STEPS, device=device)
-        init_timestep = min(int(NUM_STEPS * STRENGTH), NUM_STEPS)
-        t_start = max(NUM_STEPS - init_timestep, 0)
-        timesteps = self.scheduler.timesteps[t_start * self.scheduler.order :]
+        # 默认 NUM_STEPS（20）与旧行为逐像素一致；低步数档经 --moebius-steps /
+        # config.json 显式开启，是有损加速（步数越少越快，掩膜内细节越糊）。
+        steps = getattr(config, "moebius_steps", NUM_STEPS)
+        self.scheduler.set_timesteps(num_inference_steps=steps, device=device)
+        timesteps = _denoise_timesteps(self.scheduler, steps)
 
         noise = torch.randn_like(latents)
         noise = noise + NOISE_OFFSET * torch.randn(

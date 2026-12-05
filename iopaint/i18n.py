@@ -239,6 +239,7 @@ def build_en_cli_catalog() -> Dict[str, Any]:
                 "hd_strategy_crop_merge_max_pixels": "Pixel area cap for a merged crop",
                 "dynamic_context": "JSON file of DynamicContextConfig fields, used "
                 "when hd_strategy=Dynamic",
+                "moebius_steps": "Moebius denoising steps",
                 "enable_interactive_seg": "Enable interactive segmentation (Segment "
                 "Anything)",
                 "interactive_seg_model": "Segment Anything model, larger is more "

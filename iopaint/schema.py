@@ -414,6 +414,10 @@ class ApiConfig(BaseModel):
     dynamic_context: DynamicContextConfig = Field(
         default_factory=lambda: DynamicContextConfig(), exclude=True
     )
+    # Moebius 去噪步数。默认 20（即上游训练的 20 步、strength 0.99 下实际 19 步），
+    # 与旧行为逐像素一致；调低可换速度（16 步 ~1.25×，掩膜内 PSNR 35dB，人眼基本无感），
+    # 但产物不再与默认一致。启动时用 --moebius-steps 或 config.json 覆盖。
+    moebius_steps: int = Field(20, ge=1, le=20)
     enable_interactive_seg: bool
     interactive_seg_model: InteractiveSegModel
     interactive_seg_device: Device
@@ -654,6 +658,8 @@ class InpaintRequest(InpaintParams):
     dynamic_context: DynamicContextConfig = Field(
         default_factory=lambda: DynamicContextConfig()
     )
+    # Moebius 去噪步数：HTTP 请求由服务端用 ApiConfig 覆盖，批量模式可在 --config JSON 里给。
+    moebius_steps: int = Field(20, ge=1, le=20)
     # mask 外扩像素数：覆盖水印/文字的抗锯齿边和 JPEG 振铃。这些像素不属于
     # mask，推理后原样保留，会像孤立的小点。0 = 关闭。
     mask_dilate: int = Field(2, ge=0, le=64)

@@ -816,6 +816,8 @@ class Api:
         )
         # 动态上下文参数同样以服务端配置为准（HTTP 表单不支持嵌套模型）
         req.dynamic_context = self.config.dynamic_context
+        # Moebius 去噪步数以服务端配置为准；WebUI 不暴露这个旋钮
+        req.moebius_steps = self.config.moebius_steps
         mask: Optional[np.ndarray] = None
         if mask_bytes is not None:
             mask, _, _, _ = _decode_uploaded_image(

@@ -375,6 +375,13 @@ def start(
         help=cli_text("cli.help.dynamic_context"),
         rich_help_panel=cli_text("cli.panel.hd"),
     ),
+    moebius_steps: int = Option(
+        20,
+        help=cli_text("cli.help.moebius_steps"),
+        min=1,
+        max=20,
+        rich_help_panel=cli_text("cli.panel.model"),
+    ),
     enable_interactive_seg: bool = Option(
         False,
         "--enable-interactive-seg",
@@ -564,6 +571,7 @@ def start(
         hd_strategy_crop_merge=hd_strategy_crop_merge,
         hd_strategy_crop_merge_max_pixels=hd_strategy_crop_merge_max_pixels,
         dynamic_context=_load_dynamic_context(dynamic_context),
+        moebius_steps=moebius_steps,
         enable_interactive_seg=enable_interactive_seg,
         interactive_seg_model=interactive_seg_model,
         interactive_seg_device=interactive_seg_device,
