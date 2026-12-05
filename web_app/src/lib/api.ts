@@ -347,15 +347,6 @@ export async function saveBlobToOutput(
   }
 }
 
-export async function downloadToOutput(
-  image: HTMLImageElement,
-  filename: string,
-  mimeType: string
-) {
-  const blob = await (await fetch(image.src)).blob()
-  return saveBlobToOutput(blob, filename, mimeType)
-}
-
 export async function getGenInfo(
   file: File | null,
   mediaRef: MediaRef | null = null

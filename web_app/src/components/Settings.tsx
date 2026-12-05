@@ -4,9 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "./ui/dialog"
 import { Settings } from "lucide-react"
 import { useTranslation } from "react-i18next"
-import { zodResolver } from "@hookform/resolvers/zod"
 import { useForm } from "react-hook-form"
-import * as z from "zod"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import {
@@ -53,22 +51,20 @@ import {
 import { Label } from "./ui/label"
 import { SUPPORTED_LOCALES, localeDisplayName } from "@/lib/i18n"
 
-const formSchema = z.object({
-  enableFileManager: z.boolean(),
-  inputDirectory: z.string(),
-  outputDirectory: z.string(),
-  enableDownloadMask: z.boolean(),
-  enableManualInpainting: z.boolean(),
-  enableAutoExtractPrompt: z.boolean(),
-  removeBGModel: z.string(),
-  realesrganModel: z.string(),
-  interactiveSegModel: z.string(),
-})
+// 设置面板只有受控开关和下拉框，值都来自本地 state 或 serverConfig，没有
+// 用户自由输入的文本，因此不需要 zod 校验，直接用类型描述表单值。
+type SettingsFormValues = {
+  enableDownloadMask: boolean
+  enableManualInpainting: boolean
+  enableAutoExtractPrompt: boolean
+  removeBGModel: string
+  realesrganModel: string
+  interactiveSegModel: string
+}
 
 const TAB_GENERAL = "general"
 const TAB_MODEL = "model"
 const TAB_PLUGINS = "plugins"
-// const TAB_FILE_MANAGER = "fileManager"
 
 const TAB_NAMES = [TAB_MODEL, TAB_GENERAL, TAB_PLUGINS] as const
 
@@ -99,14 +95,12 @@ function SettingsDialogContent() {
     updateAppState,
     settings,
     updateSettings,
-    fileManagerState,
     setAppModel,
     setServerConfig,
   ] = useStore((state) => [
     state.updateAppState,
     state.settings,
     state.updateSettings,
-    state.fileManagerState,
     state.setModel,
     state.setServerConfig,
   ])
@@ -129,14 +123,11 @@ function SettingsDialogContent() {
   })
 
   // 1. Define your form.
-  const form = useForm<z.infer<typeof formSchema>>({
-    resolver: zodResolver(formSchema),
+  const form = useForm<SettingsFormValues>({
     defaultValues: {
       enableDownloadMask: settings.enableDownloadMask,
       enableManualInpainting: settings.enableManualInpainting,
       enableAutoExtractPrompt: settings.enableAutoExtractPrompt,
-      inputDirectory: fileManagerState.inputDirectory,
-      outputDirectory: fileManagerState.outputDirectory,
       removeBGModel: serverConfig?.removeBGModel,
       realesrganModel: serverConfig?.realesrganModel,
       interactiveSegModel: serverConfig?.interactiveSegModel,
@@ -152,19 +143,12 @@ function SettingsDialogContent() {
     }
   }, [form, serverConfig, setServerConfig])
 
-  async function onSubmit(values: z.infer<typeof formSchema>) {
-    // Do something with the form values. ✅ This will be type-safe and validated.
+  async function onSubmit(values: SettingsFormValues) {
     updateSettings({
       enableDownloadMask: values.enableDownloadMask,
       enableManualInpainting: values.enableManualInpainting,
       enableAutoExtractPrompt: values.enableAutoExtractPrompt,
     })
-
-    // TODO: validate input/output Directory
-    // updateFileManagerState({
-    //   inputDirectory: values.inputDirectory,
-    //   outputDirectory: values.outputDirectory,
-    // })
 
     const shouldSwitchModel = model.name !== settings.model.name
     const shouldSwitchRemoveBGModel =
@@ -708,22 +692,20 @@ function SettingsDialogContent() {
             <Separator orientation="vertical" />
             <Form {...form}>
               <div className="flex w-full justify-center">
-                <form onSubmit={form.handleSubmit(onSubmit)}>
+                {/* 提交只有 onOpenChange 一条入口（Esc / 点遮罩 / Ok 都走它）。
+                    所以这里用 div 而不是 form：Ok 放在 form 里默认是 submit，
+                    会绕过 onOpenChange 再提交一次。 */}
+                <div>
                   {tab === TAB_MODEL ? renderModelSettings() : <></>}
                   {tab === TAB_GENERAL ? renderGeneralSettings() : <></>}
                   {tab === TAB_PLUGINS ? renderPluginsSettings() : <></>}
-                  {/* {tab === TAB_FILE_MANAGER ? (
-                    renderFileManagerSettings()
-                  ) : (
-                    <></>
-                  )} */}
 
                   <div className="absolute right-10 bottom-6">
-                    <Button onClick={() => onOpenChange(false)}>
+                    <Button type="button" onClick={() => onOpenChange(false)}>
                       {t("settings.ok")}
                     </Button>
                   </div>
-                </form>
+                </div>
               </div>
             </Form>
           </div>

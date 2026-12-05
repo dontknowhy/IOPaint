@@ -632,6 +632,40 @@ class TestDialogHotkeys:
         page.keyboard.press("Escape")
         expect(heading).to_be_hidden(timeout=3000)
 
+    def test_ok_button_persists_switches(
+        self, browser_instance: Any, iopaint_server: Any
+    ) -> None:
+        """Ok 按钮和 Esc/s 热键必须落在同一条提交通路上。
+
+        General 页只有受控开关，拨完点 Ok 就该把值写进持久化的 settings。
+        这条路径原来没有任何测试：只有 Esc 和 s 热键被覆盖过，所以 Ok 上
+        是否还会多走一道 form 提交（`<form onSubmit>` + 默认 submit 的按钮）
+        一直没被约束住。
+        """
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+
+        def manual_inpainting_saved() -> bool:
+            raw = pg.evaluate("() => localStorage.getItem('ZUSTAND_STATE')")
+            if not raw:
+                return False
+            return json.loads(raw)["state"]["settings"]["enableManualInpainting"]
+
+        assert manual_inpainting_saved() is False, "新 context 该是默认设置"
+
+        pg.keyboard.press("s")
+        expect(pg.get_by_role("heading", name="Settings")).to_be_visible(timeout=3000)
+        pg.get_by_role("button", name="General").click()
+        switch = pg.get_by_role("switch").first
+        switch.click()
+        expect(switch).to_have_attribute("aria-checked", "true", timeout=3000)
+
+        pg.get_by_role("button", name="Ok").click()
+        expect(pg.get_by_role("heading", name="Settings")).to_be_hidden(timeout=3000)
+
+        assert manual_inpainting_saved() is True, "点 Ok 没有把开关值写进 settings"
+
+        ctx.close()
+
 
 class TestBrushSizeHotkeys:
     """[ / ] 必须真的改到底部笔刷滑块的值（role=slider, max=200 是笔刷那根；

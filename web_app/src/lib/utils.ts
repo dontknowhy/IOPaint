@@ -39,13 +39,6 @@ export function keepGUIAlive() {
   _keepAliveTimer = setInterval(keepAliveServer, intervalRequest)
 }
 
-export function stopGUIAlive() {
-  if (_keepAliveTimer !== null) {
-    clearInterval(_keepAliveTimer)
-    _keepAliveTimer = null
-  }
-}
-
 export function loadImage(image: HTMLImageElement, src: string) {
   return new Promise((resolve, reject) => {
     const initSRC = image.src
@@ -495,22 +488,6 @@ export function extFromMime(mime?: string | null): string | undefined {
     return undefined
   }
   return EXT_BY_MIME[mime.split(";")[0].trim().toLowerCase()]
-}
-
-/**
- * 由 blob: URL 取出实际字节的 MIME（渲染结果的 blob 类型 = 响应 Content-Type）。
- * 拿不到时返回 undefined，调用方回退到原来的扩展名。
- */
-export async function mimeFromSrc(src: string): Promise<string | undefined> {
-  if (!src.startsWith("blob:")) {
-    return undefined
-  }
-  try {
-    const blob = await (await fetch(src)).blob()
-    return blob.type || undefined
-  } catch {
-    return undefined
-  }
 }
 
 /**

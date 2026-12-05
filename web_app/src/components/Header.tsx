@@ -12,7 +12,7 @@ import { getErrorMessage } from "@/lib/utils"
 import Coffee from "./Coffee"
 import { useToast } from "./ui/use-toast"
 
-// 设置面板（zod + react-hook-form + react-query）和文件管理器（fuse.js +
+// 设置面板（react-hook-form + react-query）和文件管理器（fuse.js +
 // react-photo-album + lodash）都是点开才用得上的，而且里面还各带一个 Dialog。
 // 静态引入时它们全算进首屏 chunk（Firefox 上 DCL 就要 370ms），改成按需加载
 // 后这部分在 first paint 之后才下载，不挡首屏。
