@@ -100,7 +100,6 @@ from iopaint.schema import (
     InteractiveSegModel,
     RealESRGANModel,
     Choices,
-    HDStrategy,
 )
 
 CURRENT_DIR = Path(__file__).parent.absolute().resolve()
@@ -216,13 +215,13 @@ def _inpaint_request_from_form(form: InpaintForm) -> InpaintRequest:
         except json.JSONDecodeError as e:
             raise HTTPException(
                 status_code=422, detail=f"mask_strokes is not valid JSON: {e}"
-            )
+            ) from e
     try:
         return InpaintRequest(**data)
     except ValidationError as e:
         # 表单模型的字段约束在 FastAPI 里已经校验过一轮；这里只剩跨字段规则
         #（笔迹总点数），仍按 422 回，保持与 JSON 时代一致的错误形状。
-        raise RequestValidationError(e.errors())
+        raise RequestValidationError(e.errors()) from e
 
 
 def _decode_uploaded_image(
@@ -233,8 +232,8 @@ def _decode_uploaded_image(
         return decode_base64_to_image(
             gray=gray, max_pixels=max_pixels, image_bytes=raw
         )
-    except UnidentifiedImageError:
-        raise HTTPException(status_code=400, detail="invalid image data")
+    except UnidentifiedImageError as e:
+        raise HTTPException(status_code=400, detail="invalid image data") from e
 
 
 async def _read_upload(
@@ -842,7 +841,6 @@ class Api:
             infos = lease.infos
             ext = lease.ext
             source_sampling = lease.source_sampling
-            source_bytes = lease.source_bytes
             logger.debug(
                 f"revision cache hit: {image.shape[1]}x{image.shape[0]} "
                 f"generation={lease.branch_generation()}"

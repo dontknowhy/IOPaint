@@ -123,10 +123,10 @@ class FileManager:
         try:
             file_path = (base / filename).resolve()
             file_path.relative_to(base)
-        except (ValueError, OSError):  # 不在 base 之下 / 非法路径
+        except (ValueError, OSError) as e:  # 不在 base 之下 / 非法路径
             raise HTTPException(
                 status_code=422, detail=f"invalid filename: {filename}"
-            )
+            ) from e
         return file_path
 
     @property
@@ -237,10 +237,10 @@ class FileManager:
         )
         try:
             source_stat = original_filepath.stat()
-        except OSError:
+        except OSError as e:
             raise HTTPException(
                 status_code=422, detail=f"file not found: {original_filename}"
-            )
+            ) from e
 
         # 缩略图命中只需源文件指纹。原实现每次都 `storage.read()` 整个原图再
         # `Image.open(BytesIO(...))`，12MP JPEG 命中一次也要读 11.8MB / ~2ms。
@@ -266,10 +266,10 @@ class FileManager:
 
         try:
             image = Image.open(original_filepath)
-        except OSError:
+        except OSError as e:
             raise HTTPException(
                 status_code=422, detail=f"file not found: {original_filename}"
-            )
+            ) from e
         try:
             # get original image format（必须在 load()/convert 之前读，见 helper 同类注释）
             options["format"] = options.get("format", image.format) or "JPEG"

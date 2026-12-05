@@ -2,7 +2,6 @@
 import importlib.metadata as importlib_metadata
 import os
 import platform
-import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 

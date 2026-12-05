@@ -30,7 +30,7 @@ from pydantic import ValidationError
 from iopaint.download import scan_models
 from loguru import logger
 
-from iopaint.const import *
+from iopaint.const import DEFAULT_MODEL, DEFAULT_MODEL_DIR, DIFFUSION_MODELS
 from iopaint.i18n import build_i18n, pick_locale, translate
 
 _config_file: Path = None

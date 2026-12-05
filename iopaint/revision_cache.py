@@ -217,7 +217,6 @@ class Lease:
         result_rgb: np.ndarray,
         *,
         alpha: Optional[np.ndarray] = None,
-        keep_unmasked_area: bool = True,
         region: Optional[Box] = None,
     ) -> Optional[str]:
         """提交一轮结果，返回新 revision。未采纳缓存时返回 None。

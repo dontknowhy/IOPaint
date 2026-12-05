@@ -59,10 +59,10 @@ def parse_size(size):
 
     try:
         thumbnail_size = [int(x) for x in size.lower().split("x", 1)]
-    except ValueError:
-        raise ValueError(  # pylint: disable=raise-missing-from
+    except ValueError as e:
+        raise ValueError(
             "Bad thumbnail size format. Valid format is INTxINT."
-        )
+        ) from e
 
     if len(thumbnail_size) == 1:
         # If the size parameter only contains a single integer, assume square aspect.

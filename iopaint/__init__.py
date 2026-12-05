@@ -47,7 +47,7 @@ def fix_window_pytorch():
                 if b"libomp140.x86_64.dll" not in contents:
                     break
             try:
-                mydll = ctypes.cdll.LoadLibrary(test_file)
+                ctypes.cdll.LoadLibrary(test_file)
             except FileNotFoundError:
                 logging.warning("Detected pytorch version with libomp issue, patching.")
                 shutil.copyfile(os.path.join(lib_folder, "libiomp5md.dll"), dest)

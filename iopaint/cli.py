@@ -1,4 +1,5 @@
 import json
+import os
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,7 +11,12 @@ from loguru import logger
 from typer import Option
 from typer_config import use_json_config
 
-from iopaint.const import *
+from iopaint.const import (
+    AVAILABLE_MODELS,
+    DEFAULT_MODEL,
+    DEFAULT_MODEL_DIR,
+    DIFFUSION_MODELS,
+)
 from iopaint.i18n import cli_text
 from iopaint.runtime import (
     setup_model_dir,
@@ -42,7 +48,7 @@ def _load_dynamic_context(path: Optional[Path]) -> DynamicContextConfig:
         return DynamicContextConfig(**data)
     except (OSError, json.JSONDecodeError, ValueError) as e:
         logger.error(cli_text("cli.error.dynamic_context", path=path, error=e))
-        raise SystemExit(1)
+        raise SystemExit(1) from e
 
 
 def _resolve_cli_device(device: str, gpu_id: Optional[int]):
@@ -53,7 +59,7 @@ def _resolve_cli_device(device: str, gpu_id: Optional[int]):
         parsed_gpu_id = resolve_gpu_id(parsed_device, parsed_gpu_id)
     except ValueError as e:
         logger.error(str(e))
-        raise SystemExit(1)
+        raise SystemExit(1) from e
     if parsed_gpu_id is not None:
         logger.info(f"Using GPU {parsed_gpu_id}")
     return parsed_device, parsed_gpu_id
@@ -110,7 +116,7 @@ def download(
         cli_download_model(model)
     except ModelLoadError as e:
         logger.error(cli_text("cli.error.model_download", model=model, error=e))
-        raise SystemExit(1)
+        raise SystemExit(1) from e
 
 
 @typer_app.command(name="list", help=cli_text("cli.command.list"))
@@ -164,7 +170,7 @@ def run(
             cli_download_model(model)
         except ModelLoadError as e:
             logger.error(cli_text("cli.error.model_download", model=model, error=e))
-            raise SystemExit(1)
+            raise SystemExit(1) from e
 
     from iopaint.batch_processing import batch_inpaint
 
@@ -454,7 +460,7 @@ def start(
         parsed_export_format = _resolve_export_format(export_format)
     except ValueError as e:
         logger.error(str(e))
-        raise SystemExit(1)
+        raise SystemExit(1) from e
     device, gpu_id = _resolve_cli_device(device, gpu_id)
     if force_fp16 and no_half:
         logger.warning("--force-fp16 is ignored because --no-half (fp32) is set")
@@ -508,7 +514,7 @@ def start(
         except ModelLoadError as e:
             # 启动期下载失败：打印错误并退出，语义与原 SystemExit(1) 一致
             logger.error(cli_text("cli.error.model_download", model=model, error=e))
-            raise SystemExit(1)
+            raise SystemExit(1) from e
 
     from iopaint.api import Api
     from iopaint.schema import ApiConfig
@@ -579,7 +585,7 @@ def start(
     except ModelLoadError as e:
         # 插件依赖缺失 / 模型加载失败：启动期语义保持“打印错误并退出”
         logger.error(cli_text("cli.error.start_failed", error=e))
-        raise SystemExit(1)
+        raise SystemExit(1) from e
     api.launch()
 
 
