@@ -350,6 +350,59 @@ random ring coordinates) reach 10.93 against the dense optimum's 9.21 on
 texture raises the statistic more than borrowing matching texture. Agreement
 with the dense choice, not `hp`, is what the two-pass matcher is checked against.
 
+## Semi-transparent watermarks (measured, not wired)
+
+Half-transparent white lettering is the complaint that the watermark itself is
+still visible, and that the texture under it is gone. Both parts are real but
+they have different causes, and only the second one is fixable at the pixel
+level.
+
+A masked pixel is not lost information. If the overlay is `s = (1-w)·gt + w·255`,
+the inverse `(s − 255w)/(1 − w)` restores it exactly. Measured on synthetic
+overlays (known glyph, known alpha, textured 512² windows of the real samples):
+true `w` gives **48.6 dB** against 16.3 dB for simply inpainting the whole blob.
+The whole gap is the alpha estimate — with a uniformly wrong `w` the same
+inverse gives 39.1 dB at ±0.01, 34.7 dB at ±0.02 and 27.7 dB at ±0.05. So the
+question is not whether texture survives, it is whether `w` can be estimated to
+a couple of hundredths without knowing the glyph.
+
+Everything tried for that fell short:
+
+- **Narrowing the mask first.** The gain is real when the mask is tight: a
+  synthetic fat blob scores 16.98 dB and the glyph-shaped mask 24.81 dB with the
+  same model (+7.8 dB), because the blob repaints clean pixels. But a detector
+  built on brightening (`gray − medianBlur(gray, 61)`) cannot cut the blob
+  without leaving white residue: every operating point that keeps recall ≥ 0.99
+  keeps 98–100% of the blob, i.e. it degenerates into the blob, and the points
+  that do cut (to 35%) drop recall to 0.55 and score 14.3 dB — below the blob at
+  20.8 dB. One missed stroke pixel is a visible white ghost, so recall cannot be
+  traded for precision. The `medianBlur − gray` sign is the trap here: on white
+  lettering the residual is negative, and the polarity matters (interiors read
+  −24 to −37, clean texture +9 to +12).
+- **Selective fill.** Keep the whole blob in the network, then take LaMa only
+  where the pixel looks brightened. 16.28 → 19.46 dB on synthetic, but the glyph
+  outline stays half-visible: the brightened pixels get an invented texture that
+  does not match the surroundings.
+- **Per-pixel unmix from a LaMa guess.** `w = (s − lama)/(255 − lama)`; 18.95 dB
+  unsmoothed, and iterating (unblend → inpaint → re-estimate) oscillates
+  (22.01 → 18.94 → 22.63 dB) because the guess already carries the watermark.
+- **Scalar alpha plus mark colour.** Collapsing per-pixel `w` to one alpha times
+  a thresholded glyph helps only marginally (19.58 dB) since the estimate is
+  biased low by 0.05–0.06, which is the 27.7 dB error tier. Estimating alpha by
+  matching the stroke interior to the clean ring is the one cue that works with
+  a true glyph (39.1 dB on synthetic), but on real samples it does not transfer:
+  stroke interiors are busier than the ring (std 48.7 vs 45.6), so 2 of 5
+  samples clamp alpha at its floor and solve for mark colours above 1000.
+
+Real samples confirm the dead end (hole high-pass std, ring 10.33 for scale):
+marked 26.47, plain LaMa 7.97, selective fill 14.57, per-pixel unmix 15.50,
+smoothed unmix 29.26. Fill and unmix move the statistic toward the ring but the
+side-by-side crops show why it does not matter: they redraw the lettering
+(1796390635316 gets its yellow logo back, 1796013659476 keeps a "FuR." ghost),
+while LaMa erases it. Nothing here beats inpainting the whole mask, so none of it
+is wired into `iopaint/`: the residue is a limitation of the overlay, not of the
+context window, and a bigger pad does not change any of these numbers.
+
 ## Sample register
 
 The original ten pairs were replaced; the old `~/下载/sample` directory is gone
