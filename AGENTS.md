@@ -86,7 +86,7 @@ rm -rf iopaint/web_app && cp -r web_app/dist iopaint/web_app
 
 ## Tests
 
-- `pytest -m "not slow" -q` from the repo root is the fast/offline suite (943 passed / 316 deselected, ~2min on this
+- `pytest -m "not slow" -q` from the repo root is the fast/offline suite (945 passed / 316 deselected, ~2min on this
   box; no weights, no GPU, no
   frontend build — `test_webui` self-skips when `iopaint/web_app` is absent). `pytest.ini` declares the `slow`
   marker; weight-heavy files opt out with a module-level `pytestmark = pytest.mark.slow`, so new test files are never
@@ -216,7 +216,13 @@ confirms idle/free VRAM and `CUDA_VISIBLE_DEVICES=<idx>` selects the card.
   back in; `mask` stays as the fallback for extraMasks. `/inpaint`
   and `/export` are **multipart**: `image`/`mask` are file parts (`InpaintForm`/`ExportForm` in `iopaint/schema.py`),
   `mask_strokes` travels as a JSON form field and is parsed into `InpaintRequest`, and plugin/`/adjust_mask` endpoints
-  keep their base64 JSON bodies. File parts are capped at `MAX_UPLOAD_BYTES` (48MB, the bytes a 64M-char base64 field
+  keep their base64 JSON bodies. FastAPI reads a bool that the form never carried as an **unchecked checkbox** and fills
+  `False` (`_extract_form_body`'s `infer_false_if_missing`), which overrides a schema default of `True`; the frontend
+  never sends `sd_keep_unmasked_area`, so `_inpaint_request_from_form` takes the form's real key set and drops every
+  `bool` missing from it, letting the schema default win (`zits_wireframe` and `sd_keep_unmasked_area` are the only
+  two). Without that, the `_pad_forward` composite never runs and a model that decodes the whole canvas (Moebius)
+  replaces the pixels outside the mask across the whole crop window. File parts are capped at `MAX_UPLOAD_BYTES`
+  (48MB, the bytes a 64M-char base64 field
   used to decode to) with a 413; non-image bytes answer 400. Request CPU work is single-pass: uploaded bytes are
   decoded once (`_decode_uploaded_image`), PNG/JPEG responses encode straight from the ndarray (`pil_to_bytes` accepts
   uint8 RGB/RGBA), and `RevisionCache._commit` compares only the mask-bbox region it is handed (`region=`) while

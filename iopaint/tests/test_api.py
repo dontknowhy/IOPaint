@@ -3,6 +3,7 @@ import base64
 import io
 import os
 from pathlib import Path
+from typing import Any, List, Tuple
 from unittest.mock import MagicMock, patch
 
 import cv2
@@ -254,6 +255,69 @@ class TestApiInpaint:
             **multipart(form_fields(req), image=_png_image(), mask=_png_mask()),
         )
         assert resp.status_code == 200
+
+
+class _RequestSpy:
+    """包住 model_manager，记下模型实际收到的 InpaintRequest。"""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.requests: List[InpaintRequest] = []
+
+    def __call__(
+        self, image: np.ndarray, mask: np.ndarray, config: InpaintRequest
+    ) -> np.ndarray:
+        self.requests.append(config)
+        return self.inner(image, mask, config)
+
+
+class TestApiInpaintBooleanDefaults:
+    """表单里没出现的 bool 必须落回 schema 默认值。
+
+    FastAPI 按浏览器复选框语义把缺失的 bool 填成 False
+    （`fastapi/dependencies/utils.py:_extract_form_body` 的
+    `infer_false_if_missing`），会盖掉 pydantic 的默认 True。前端从来不发送
+    `sd_keep_unmasked_area`，被压成 False 后 `iopaint/model/base.py` 的掩膜外
+    合成整段失效：全图重建的模型（Moebius 这类）会把 crop 窗口里 mask 外的
+    像素一起换掉。
+    """
+
+    def _client(self, tmp_path: Path) -> Tuple[TestClient, _RequestSpy]:
+        cfg = _minimal_config(tmp_path)
+        app = FastAPI()
+        api = Api(app, cfg)
+        spy = _RequestSpy(api.model_manager)
+        api.model_manager = spy
+        return TestClient(app), spy
+
+    def test_omitted_bools_keep_schema_default(self, tmp_path: Path) -> None:
+        client, spy = self._client(tmp_path)
+
+        fields = form_fields(InpaintRequest(hd_strategy="Original"))
+        for key in ("sd_keep_unmasked_area", "zits_wireframe"):
+            fields.pop(key, None)
+        resp = client.post(
+            "/api/v1/inpaint",
+            **multipart(fields, image=_png_image(), mask=_png_mask()),
+        )
+
+        assert resp.status_code == 200
+        assert len(spy.requests) == 1
+        assert spy.requests[0].sd_keep_unmasked_area is True
+        assert spy.requests[0].zits_wireframe is True
+
+    def test_explicit_false_is_honoured(self, tmp_path: Path) -> None:
+        # 反方向也得立住：显式发 false 不能被「修复」回默认值
+        client, spy = self._client(tmp_path)
+
+        req = InpaintRequest(hd_strategy="Original", sd_keep_unmasked_area=False)
+        resp = client.post(
+            "/api/v1/inpaint",
+            **multipart(form_fields(req), image=_png_image(), mask=_png_mask()),
+        )
+
+        assert resp.status_code == 200
+        assert spy.requests[0].sd_keep_unmasked_area is False
 
 
 class TestApiInpaintMediaRef:

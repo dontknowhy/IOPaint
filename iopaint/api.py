@@ -204,11 +204,24 @@ def _max_pixels_for_request(request: Optional[Request]) -> Optional[int]:
     return EXTERNAL_MAX_IMAGE_PIXELS
 
 
-def _inpaint_request_from_form(form: InpaintForm) -> InpaintRequest:
-    """multipart 表单 → `InpaintRequest`：笔迹是 JSON 文本部件，这里解码再校验。"""
+def _inpaint_request_from_form(
+    form: InpaintForm, present: Optional[set[str]] = None
+) -> InpaintRequest:
+    """multipart 表单 → `InpaintRequest`：笔迹是 JSON 文本部件，这里解码再校验。
+
+    `present` 是表单里真实出现的文本字段名。FastAPI 把表单里缺失的 bool 当成
+    未勾选的复选框填 `False`（`fastapi/dependencies/utils.py:_extract_form_body`
+    的 `infer_false_if_missing`），会盖掉默认 True 的字段。前端不发
+    `sd_keep_unmasked_area`，于是它被压成 False，`_pad_forward` 里那段合成整段
+    失效，掩膜外全变成模型重建值。缺失的 bool 一律丢弃，交还给 schema 默认值。
+    """
     data = form.model_dump(
         exclude={"image", "mask", "mask_strokes", "media_tab", "media_name"}
     )
+    if present is not None:
+        for key, value in list(data.items()):
+            if isinstance(value, bool) and key not in present:
+                del data[key]
     if form.mask_strokes:
         try:
             data["mask_strokes"] = json.loads(form.mask_strokes)
@@ -673,7 +686,8 @@ class Api:
         # base64 膨胀和一次十几 MB 的 JSON 解析。
         image_bytes = await _read_upload(form.image, "image")
         mask_bytes = await _read_upload(form.mask, "mask")
-        req = _inpaint_request_from_form(form)
+        # Starlette 缓存了 request.form()，FastAPI 已经解析过一次，这里不重复读包体。
+        req = _inpaint_request_from_form(form, set((await request.form()).keys()))
         if mask_bytes is None and req.mask_strokes is None:
             raise HTTPException(
                 status_code=400, detail="mask or mask_strokes is required"
