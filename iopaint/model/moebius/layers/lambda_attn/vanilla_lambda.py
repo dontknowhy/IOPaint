@@ -70,8 +70,15 @@ class MultiQuerySelfLambda(nn.Module):
             λp = self.pos_conv(V)
             Yp = _einsum('b h k n, b k v n -> b h v n', Q, λp.flatten(3))
         else:
-            n, m = self.rel_pos.unbind(dim = -1)
-            rel_pos_emb = self.rel_pos_emb[n, m]
+            # rel_pos_emb[n, m] 是与输入无关的常量 gather：索引在 CPU 上，
+            # 每步都要 H2D 拷贝索引再 gather 上百万元素。这里物化一次并缓存，
+            # 后续去噪步直接复用；权重加载在首次 forward 之前完成，故缓存不会过期。
+            cached = getattr(self, "_cached_rel_pos_emb", None)
+            if cached is None or cached.device != self.rel_pos_emb.device:
+                n, m = self.rel_pos.unbind(dim = -1)
+                cached = self.rel_pos_emb[n, m]
+                self._cached_rel_pos_emb = cached
+            rel_pos_emb = cached
             λp = _einsum('n m k u, b u v m -> b n k v', rel_pos_emb, V)
             Yp = _einsum('b h k n, b n k v -> b h v n', Q, λp)
  
@@ -141,8 +148,15 @@ class MultiQueryCrossLambda(nn.Module):
             λp = self.pos_conv(V)
             Yp = _einsum('b h k n, b k v n -> b h v n', Q, λp.flatten(3))
         else:
-            n, m = self.rel_pos.unbind(dim = -1)
-            rel_pos_emb = self.rel_pos_emb[n, m]
+            # rel_pos_emb[n, m] 是与输入无关的常量 gather：索引在 CPU 上，
+            # 每步都要 H2D 拷贝索引再 gather 上百万元素。这里物化一次并缓存，
+            # 后续去噪步直接复用；权重加载在首次 forward 之前完成，故缓存不会过期。
+            cached = getattr(self, "_cached_rel_pos_emb", None)
+            if cached is None or cached.device != self.rel_pos_emb.device:
+                n, m = self.rel_pos.unbind(dim = -1)
+                cached = self.rel_pos_emb[n, m]
+                self._cached_rel_pos_emb = cached
+            rel_pos_emb = cached
             λp = _einsum('n m k u, b u v m -> b n k v', rel_pos_emb, V)
             Yp = _einsum('b h k n, b n k v -> b h v n', Q, λp)
 

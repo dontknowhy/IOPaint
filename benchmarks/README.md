@@ -49,6 +49,7 @@ python benchmarks/run.py --bench-compare benchmarks/baselines/local.json \
 | --- | --- |
 | `test_inpaint_cpu_path.py` | `/api/v1/inpaint` 与 `/api/v1/export` 的纯 CPU 段；假模型把推理摘成固定开销 |
 | `test_inpaint_latency.py` | 真模型推理：LaMa 256/512/1024、SD1.5 inpainting UNet 单步；带峰值显存 |
+| `test_moebius_latency.py` | Moebius 512² 完整 forward；rel_pos gather 缓存 A/B（`moebius.forward` vs `.nocache`）+ 位精确守卫；带峰值显存 |
 | `test_server_config_scan_cache.py` | `/server-config` 不许按请求重扫模型目录（调用计数守卫）+ 耗时记录 |
 
 `test_inpaint_cpu_path.py` 同时跑单项 A/B（`decode.*.speedup`、`png.*.speedup`），
@@ -79,6 +80,7 @@ GPU（`IOPAINT_BENCH_GPU=0` → `NVIDIA P104-100 cuda:0 sm_61`，torch 2.14.1+cu
 | `lama.512` | 143.0 ms | 330 / 456 MiB |
 | `lama.1024` | 537.3 ms | 729 / 1486 MiB |
 | `sd15.unet.step`（fp32，batch=2） | 411.6 ms | 3875 / 4278 MiB |
+| `moebius.forward`（512²，19 步 DDIM，fp32） | 6.70 s | 2038 / 2946 MiB |
 
 这些数字只说明当前实现的大致量级；做回归请用 `--bench-save` / `--bench-compare` 在同一台机器上比。
 
