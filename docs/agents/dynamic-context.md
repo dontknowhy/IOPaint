@@ -350,6 +350,35 @@ random ring coordinates) reach 10.93 against the dense optimum's 9.21 on
 texture raises the statistic more than borrowing matching texture. Agreement
 with the dense choice, not `hp`, is what the two-pass matcher is checked against.
 
+The blind comparison says the transfer loses, and says which knob does it.
+`benchmarks/detail_ab_eval.py` renders LaMa against LaMa plus the residual for
+the same hole, shuffles A/B and records `deficit` (hole gradient over ring
+gradient), `match` (hole-to-ring feature distance over the ring's own spread) and
+`cover` (share of hole pixels that receive any donor) next to the answer. Two
+rounds, `gain=2`: 3/24 over hidden 160×160 clean boxes and 2/12 over the samples'
+own `<stem>_mask.png`, 5/36 combined at `p = 1.3e-5`. No recorded statistic gates
+that: the two preferred cases carry `match` 0.039 and 0.006 while rejected ones
+carry 0.010, and `deficit` overlaps across the whole range.
+
+What does predict rejection is the amount of grain it adds. `hp_ratio`, the
+hole's high-pass std after the transfer over before it, is 1.18–1.71 at `gain=2`
+(mean 1.39) on real masks — above the ring's own texture level — and the seven
+cases past 1.4 were rejected unanimously while both preferences sat at 1.27 and
+1.30 (`corr(hp_ratio, preferred) = −0.35`, n=12). Sweeping `gain` on the same 14
+samples gives 1.04 / 1.13 / 1.25 / 1.39 mean `hp_ratio` at 0.5 / 1.0 / 1.5 / 2.0.
+The 18-box calibration picked 2.0 to reach 0.94× GT, and GT was the original
+unbroken content — on a real hole the surroundings are often smoother than that,
+so the same gain overshoots. A smaller gain removes the complaint but also most
+of the visible effect.
+
+`donor_margin` does not survive a thin mask. Its 24 pixels came from isolated
+boxes, where every donor has clean room; a mask that hugs lettering or a border
+has none, and the share of hole pixels receiving a donor collapses to 0–16%
+(1796013632959 26% → 15% → 0%, 1796383169898 13% → 2% → 0%). With margin 24 on
+real masks three of fourteen cases produced byte-identical A/B pairs. Anything
+that ships this must default the margin to 0 and treat `cover` as the gate on
+whether a case can show a difference at all.
+
 ## Semi-transparent watermarks (measured, not wired)
 
 Half-transparent white lettering is the complaint that the watermark itself is

@@ -320,8 +320,9 @@ read it:
   logged/tunable score (defaults keep it out of the pad), the seam fallback, `DynamicContextConfig` /
   `--dynamic-context`, log fields, `mask_dilate` behaviour, the `benchmarks/dynamic_context_ab.py` A/B recipe, the
   `benchmarks/blind_padding_eval.py` blind page (with the flicker comparison), the ground-truth padding
-  calibration, the measured (unwired) `benchmarks/detail_transfer.py` experiment, and the semi-transparent
-  watermark measurements (why no alpha/glyph recovery is wired)
+  calibration, the measured (unwired) `benchmarks/detail_transfer.py` experiment with its
+  `benchmarks/detail_ab_eval.py` blind verdict, and the semi-transparent watermark measurements (why no
+  alpha/glyph recovery is wired)
   (trigger: touching `helper/dynamic_context.py`, `_dynamic_context_call`, or measuring dynamic padding).
 - `scripts/README.md` — what each file under `scripts/` does (`check.sh` health gate, `check_types.py`, conda setup,
   conda-pack packaging, the Playwright/JPEG perf probes) and the traps in the vendored leftovers (trigger: running or
