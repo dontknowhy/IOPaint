@@ -34,8 +34,14 @@ unconditional: `WebAppStaticFiles` answers `/` with 503 + build instructions whe
 
 ## Models and inference
 
-- Model registry: `iopaint/model/__init__.py:models` maps name → class; `ModelManager` (`iopaint/model_manager.py`)
-  scans the model dir, downloads lazily, and **serializes all inference behind a `threading.Lock`** (added to fix races
+- Model registry: `iopaint/model/__init__.py` holds `_MODEL_MODULES` (name → submodule, class, `is_erase_model`) and
+  `models`, a dict subclass that imports the module only on first `models[name]`. Importing the package therefore does
+  not import `diffusers`/`timm`, which is what keeps `iopaint start --model lama` near torch's own import cost; keep new
+  model modules out of the package `__init__` and add them to that table instead (its third column is what
+  `download.scan_inpaint_models` reads, so scanning never touches the diffusion modules). `ModelManager`
+  (`iopaint/model_manager.py`) takes `ControlNet`/`SD`/`SDXL`/`BrushNet*`/`PowerPaintV2` through its own lazy `_ctor`
+  for the same reason, scans the model dir, downloads lazily, and **serializes all inference behind a
+  `threading.Lock`** (added to fix races
   on shared scheduler state). Request paths therefore hand the whole blocking step — inference plus decode/encode — to
   `await loop.run_in_executor(None, self._inpaint_blocking, ...)` (`api.py`); keep that pattern for new blocking work so
   the event loop stays responsive.
@@ -78,6 +84,11 @@ unconditional: `WebAppStaticFiles` answers `/` with 503 + build instructions whe
 
 - Plugins are built by `iopaint/plugins/__init__.py:build_plugins` from `--enable-*` flags. Their deps
   (`onnxruntime<=1.19.2`, `rembg[cpu]`) are **not** in `requirements.txt` — use `iopaint install-plugins-packages`.
+  The six plugin classes are resolved through a module-level `__getattr__` (PEP 562) instead of top-level imports:
+  each one drags `timm`/`rembg`/`realesrgan`, and a `lama`/`cv2` server builds none of them — `iopaint.plugins` import
+  used to cost ~2s. `build_plugins` reads them via `_plugin_class`, which prefers a name already bound in the module
+  namespace so tests can monkeypatch `iopaint.plugins.<Attr>`; plugin names used by `api.py` live in `iopaint/const.py`
+  (`REMOVE_BG_NAME`, `REALESRGAN_NAME`, `INTERACTIVE_SEG_NAME`) for the same reason.
 - `GFPGANPlugin`/`RestoreFormerPlugin` share one `RealESRGANUpscaler` and use its `RealESRGANer` as `bg_upsampler`,
   which keeps per-call state on `self.img`/`self.output`; both therefore run `enhance` under `upscaler.lock`, and the
   lock order is always `plugin.lock` → `upscaler.lock` (the RealESRGAN plugin only takes its own, so no cycle).

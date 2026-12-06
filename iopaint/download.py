@@ -215,12 +215,16 @@ def scan_single_file_diffusion_models(cache_dir) -> List[ModelInfo]:
 
 def scan_inpaint_models(model_dir: Path) -> List[ModelInfo]:
     res = []
-    from iopaint.model import models
+    # 只取 erase 模型的实现：注册表是惰性的，但扩散模型那几个模块（controlnet/
+    # anytext/brushnet）一 import 就把 diffusers 拉起来，而它们这里一定用不上
+    # （is_erase_model 恒为 False）。
+    from iopaint.model import erase_model_names, models
 
     # logger.info(f"Scanning inpaint models in {model_dir}")
 
-    for name, m in models.items():
-        if m.is_erase_model and m.is_downloaded():
+    for name in erase_model_names():
+        m = models[name]
+        if m.is_downloaded():
             res.append(
                 ModelInfo(
                     name=name,

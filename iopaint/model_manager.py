@@ -8,10 +8,6 @@ import numpy as np
 
 from iopaint.download import scan_models
 from iopaint.helper import switch_mps_device
-from iopaint.model import models, ControlNet, SD, SDXL
-from iopaint.model.brushnet.brushnet_wrapper import BrushNetWrapper
-from iopaint.model.brushnet.brushnet_xl_wrapper import BrushNetXLWrapper
-from iopaint.model.power_paint.power_paint_v2 import PowerPaintV2
 from iopaint.model.utils import torch_gc, is_local_files_only
 from iopaint.runtime import (
     load_with_fallback,
@@ -24,6 +20,34 @@ from iopaint.runtime import (
     _release_memory,
 )
 from iopaint.schema import InpaintRequest, ModelInfo, ModelType
+
+# 模型构造器一律按名字懒取：它们拖着 diffusers / transformers，`iopaint start
+# --model lama` 在 init_model 之前一个都用不上（启动期那是 ~4s）。
+_LAZY_MODEL_CTORS = (
+    "models",
+    "ControlNet",
+    "SD",
+    "SDXL",
+    "BrushNetWrapper",
+    "BrushNetXLWrapper",
+    "PowerPaintV2",
+)
+
+
+def _ctor(name: str) -> Any:
+    """取模型构造器：先看本模块命名空间（测试会 monkeypatch 到这里），否则延迟 import。"""
+    fn = globals().get(name)
+    if fn is not None:
+        return fn
+    from iopaint import model as model_module
+
+    return getattr(model_module, name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_MODEL_CTORS:
+        return _ctor(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class ModelManager:
@@ -208,17 +232,18 @@ class ModelManager:
         }
 
         if model_info.support_controlnet and self.enable_controlnet:
-            return ControlNet(device, **kwargs)
+            return _ctor("ControlNet")(device, **kwargs)
 
         if model_info.support_brushnet and self.enable_brushnet:
             if model_info.model_type == ModelType.DIFFUSERS_SD:
-                return BrushNetWrapper(device, **kwargs)
+                return _ctor("BrushNetWrapper")(device, **kwargs)
             elif model_info.model_type == ModelType.DIFFUSERS_SDXL:
-                return BrushNetXLWrapper(device, **kwargs)
+                return _ctor("BrushNetXLWrapper")(device, **kwargs)
 
         if model_info.support_powerpaint_v2 and self.enable_powerpaint_v2:
-            return PowerPaintV2(device, **kwargs)
+            return _ctor("PowerPaintV2")(device, **kwargs)
 
+        models = _ctor("models")
         if model_info.name in models:
             return models[name](device, **kwargs)
 
@@ -226,13 +251,13 @@ class ModelManager:
             ModelType.DIFFUSERS_SD_INPAINT,
             ModelType.DIFFUSERS_SD,
         ]:
-            return SD(device, **kwargs)
+            return _ctor("SD")(device, **kwargs)
 
         if model_info.model_type in [
             ModelType.DIFFUSERS_SDXL_INPAINT,
             ModelType.DIFFUSERS_SDXL,
         ]:
-            return SDXL(device, **kwargs)
+            return _ctor("SDXL")(device, **kwargs)
 
         raise NotImplementedError(f"Unsupported model: {name}")
 

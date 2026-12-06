@@ -7,6 +7,10 @@
 - Don't rebuild diffusion schedulers per call — they are cached by `(sampler, lcm_lora)`.
 - Don't reload ControlNet preprocessors per request — they are lazy singletons.
 - Keep `--empty-cache-after-inpaint` default-off and off the hot path.
+- Don't import `diffusers`/`timm`/`transformers` on the `iopaint start --model lama` path — `iopaint.model`'s
+  registry, `iopaint.plugins` and `model_manager`'s constructors are lazy for that reason. `iopaint/tests/
+  test_model_registry.py` asserts it in a subprocess (a bare `import iopaint.model` / `iopaint.model.utils` must leave
+  `diffusers` out of `sys.modules`); treat a failure as a startup regression, not a test to relax.
 
 Each of those four gets a minimal benchmark design below. **#1 is implemented**, in
 `benchmarks/test_server_config_scan_cache.py`; 2–4 remain design only, waiting for a human to pick. Every design names:

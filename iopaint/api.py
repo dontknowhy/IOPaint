@@ -56,6 +56,11 @@ from loguru import logger
 from pydantic import ValidationError
 from socketio import AsyncServer
 
+from iopaint.const import (
+    INTERACTIVE_SEG_NAME,
+    REALESRGAN_NAME,
+    REMOVE_BG_NAME,
+)
 from iopaint.exceptions import ModelLoadError
 from iopaint.file_manager import FileManager
 from iopaint.helper import (
@@ -77,9 +82,8 @@ from iopaint.model.utils import torch_gc
 from iopaint.model_manager import ModelManager
 from iopaint.revision_cache import RevisionCache, sha256_bytes
 from iopaint.runtime import to_torch_device
-from iopaint.plugins import build_plugins, RealESRGANUpscaler, InteractiveSeg
+from iopaint.plugins import build_plugins
 from iopaint.plugins.base_plugin import BasePlugin
-from iopaint.plugins.remove_bg import RemoveBG
 from iopaint.schema import (
     GenInfoForm,
     GenInfoResponse,
@@ -127,10 +131,12 @@ PREVIEW_FULL_JPEG_MIN_PIXELS = 4 * 1024 * 1024
 
 # 插件模型在 ApiConfig / ServerConfigResponse 里是 enum 字段：先按同一枚举
 # 校验再写回 config，否则非法值会让后续 /server-config 一直 500。
+# 键用 const 里的插件名常量：这里不能为了拿 `.name` 去 import 插件类
+# （remove_bg → rembg/timm，启动时用不到）。
 PLUGIN_MODEL_ENUMS: Dict[str, Type[Choices]] = {
-    RemoveBG.name: RemoveBGModel,
-    RealESRGANUpscaler.name: RealESRGANModel,
-    InteractiveSeg.name: InteractiveSegModel,
+    REMOVE_BG_NAME: RemoveBGModel,
+    REALESRGAN_NAME: RealESRGANModel,
+    INTERACTIVE_SEG_NAME: InteractiveSegModel,
 }
 
 
@@ -587,11 +593,11 @@ class Api:
             # CON-1: 换模型同样要独占插件（否则与正在进行的推理互踩）
             with plugin.lock:
                 plugin.switch_model(req.model_name)
-            if req.plugin_name == RemoveBG.name:
+            if req.plugin_name == REMOVE_BG_NAME:
                 self.config.remove_bg_model = req.model_name
-            if req.plugin_name == RealESRGANUpscaler.name:
+            if req.plugin_name == REALESRGAN_NAME:
                 self.config.realesrgan_model = req.model_name
-            if req.plugin_name == InteractiveSeg.name:
+            if req.plugin_name == INTERACTIVE_SEG_NAME:
                 self.config.interactive_seg_model = req.model_name
             torch_gc()
 

@@ -23,6 +23,13 @@ MPS_UNSUPPORT_MODELS = [
 ]
 
 DEFAULT_MODEL = "lama"
+
+# 插件名（= 各插件类的 name）。放在 const 里是为了 api.py / plugins/__init__.py
+# 不必为了拼这几个字符串就 import 插件模块（那会拖 timm/rembg 进来）。
+REMOVE_BG_NAME = "RemoveBG"
+REALESRGAN_NAME = "RealESRGAN"
+INTERACTIVE_SEG_NAME = "InteractiveSeg"
+
 AVAILABLE_MODELS = ["lama", "ldm", "zits", "mat", "fcf", "manga", "cv2", "migan", MOEBIUS_NAME]
 DIFFUSION_MODELS = [
     "runwayml/stable-diffusion-inpainting",

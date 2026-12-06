@@ -14,9 +14,6 @@ from iopaint.schema import InpaintRequest
 
 from ..base import InpaintModel
 from .removal_model import RemovalModel
-from .unet_lambda_prune_lite import (
-    UNet2DLambdaDWConvMixFFNConditionModel_prune_down_mid_up_block_8x8,
-)
 
 MOEBIUS_VAE_NAME = "hustvl/PixelHacker"
 MOEBIUS_WEIGHT_FILE = "pretrained/diffusion_pytorch_model.bin"
@@ -127,6 +124,11 @@ class Moebius(InpaintModel):
 
     def init_model(self, device: torch.device, **kwargs: Any) -> None:
         from diffusers.models import AutoencoderKL
+        # UNet 那份实现 import 了 diffusers 一大片；只有真跑 Moebius 才需要，
+        # 放在这里就不会拖慢 `iopaint start --model lama` 的启动扫描。
+        from .unet_lambda_prune_lite import (
+            UNet2DLambdaDWConvMixFFNConditionModel_prune_down_mid_up_block_8x8,
+        )
 
         weight_path, vae_dir = self.download(is_local_files_only(**kwargs))
 
