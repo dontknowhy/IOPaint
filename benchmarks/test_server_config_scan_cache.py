@@ -47,7 +47,7 @@ def _count_scans(api, monkeypatch):
 
 
 def test_server_config_is_served_from_cache(tmp_path, monkeypatch):
-    """主断言：连续 3 次请求 0 次重扫（`scan_models` 单次 ~2s，见 AGENTS.md）。"""
+    """主断言：连续 3 次请求 0 次重扫（`scan_models` 单次 ~2s，见 docs/agents/perf-guards.md）。"""
     api, client = _client(tmp_path)
     calls = _count_scans(api, monkeypatch)
 

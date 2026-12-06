@@ -8,8 +8,8 @@ name: Slow smoke
 #
 # SD / ControlNet 这一级的慢速测试不在这里跑：GitHub-hosted runner 只有约 16GB
 # 内存、纯 CPU，且没有持久权重缓存（缓存上限 10GB + 7 天过期，SD 级资产 ~20GB
-# 每轮重下、10+ 分钟才能开跑）。本地 GPU 机器的跑法见 AGENTS.md 的
-# "Slow tests (run locally)" 一节。
+# 每轮重下、10+ 分钟才能开跑）。本地 GPU 机器的跑法见
+# docs/agents/slow-tests.md。
 on:
   workflow_dispatch:
 
@@ -74,7 +74,7 @@ jobs:
       # 只下 lama/fcf：验证 `python -m iopaint download` 链路 + 支撑
       # test_local_models 的参数化（_LOCAL_MODELS = scan_models()，cv2 无权重）。
       # 不预下载 ldm/zits/mat/manga/migan，该文件自动只测盘上有的，内存可控。
-      # SD1.5 / ControlNet / 插件权重不进 CI，属本地范围（见 AGENTS.md）。
+      # SD1.5 / ControlNet / 插件权重不进 CI，属本地范围（见 docs/agents/slow-tests.md）。
       - name: Pre-download models
         run: |
           for m in lama fcf; do

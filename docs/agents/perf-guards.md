@@ -1,9 +1,17 @@
 # Perf guard benchmark designs (guard #1 implemented — local `python benchmarks/run.py`, not CI)
 
-The four perf regressions listed under **Architecture** in AGENTS.md each get a minimal benchmark design here.
-**#1 is implemented**, in `benchmarks/test_server_config_scan_cache.py`; 2–4 remain design only, waiting for a human
-to pick. Every design names: what to measure, the hook point, how to set the threshold, and whether it belongs in the
-fast suite or the slow/local set. A new agent should be able to implement one from this doc alone.
+## Regressions to avoid
+
+- Don't call `scan_models()` per request — `/api/v1/server-config` uses the cached
+  `ModelManager.get_available_models()`; a scan costs ~2s.
+- Don't rebuild diffusion schedulers per call — they are cached by `(sampler, lcm_lora)`.
+- Don't reload ControlNet preprocessors per request — they are lazy singletons.
+- Keep `--empty-cache-after-inpaint` default-off and off the hot path.
+
+Each of those four gets a minimal benchmark design below. **#1 is implemented**, in
+`benchmarks/test_server_config_scan_cache.py`; 2–4 remain design only, waiting for a human to pick. Every design names:
+what to measure, the hook point, how to set the threshold, and whether it belongs in the fast suite or the slow/local
+set. A new agent should be able to implement one from this doc alone.
 
 General rules for all four:
 

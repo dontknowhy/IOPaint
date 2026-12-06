@@ -2,7 +2,7 @@
 以及 main() 的 UI 组装冒烟（launch 打桩，不起服务）。
 
 web_config 顶层 import gradio（~2s），只在此文件付一次。save_config 的签名与
-gr 组件列表是位置绑定的（AGENTS.md gotcha），这里用 **kwargs 调用以稳住解耦。
+gr 组件列表是位置绑定的（docs/agents/web-config.md），这里用 **kwargs 调用以稳住解耦。
 """
 import inspect
 import json

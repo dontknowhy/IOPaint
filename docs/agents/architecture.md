@@ -1,0 +1,143 @@
+# Architecture details
+
+Long form of **Architecture** in AGENTS.md: the request path, model internals, plugins, revisions and the display
+preview. Trigger: touching `iopaint/api.py`, `iopaint/model/`, `iopaint/revision_cache.py`, `iopaint/plugins/`, or the
+`/inpaint`/`/export` request shapes.
+
+## Request path and data contract
+
+- Entry: `iopaint/__init__.py:entry_point` → `iopaint/cli.py:typer_app` (typer). `cli.py:start` validates paths, dumps
+  the env, builds a pydantic `ApiConfig` (`iopaint/schema.py`) and constructs `iopaint/api.py:Api`.
+- `Api` owns the routes (`/api/v1/*`, all registered in `api.py:__init__`), exception middleware, the FileManager, the
+  plugins, and the static + socket.io mounts. New endpoints go through `self.add_api_route` in `__init__`.
+- Model contract: each model implements `forward(image, mask, config: InpaintRequest)` and returns a **BGR** numpy
+  array. Input image is RGB, mask is single-channel 0/255 with the same HxW as the image (API returns 400 on mismatch).
+  Respect each class's `pad_mod` and `is_erase_model` flags.
+- Image size limits are per-source, not global: `iopaint/__init__.py` disables Pillow's `MAX_IMAGE_PIXELS`, and every
+  decode takes `max_pixels` from `_max_pixels_for_request` (`api.py`) — 100MP for external clients, unlimited for
+  loopback/RFC1918 (a request carrying `Forwarded`/`X-Forwarded-For`/`X-Real-IP` counts as external, since a same-host
+  reverse proxy otherwise makes every client look private). New decode paths must pass it; don't re-enable the global
+  Pillow check. The extender canvas (source image ∪ extender rect, the union `iopaint/model/base.py:_do_outpainting`
+  builds) is capped by the same `max_pixels` and answers 413 before inference, because the canvas can be far larger than
+  the decoded image. Both decode paths run high-bit-depth grayscale (`I;16`, `I;16B`, `I;16L`, `I`) through
+  `helper._to_8bit_gray` first: Pillow's `convert()` clips those modes to 255 instead of scaling, which turns a 16-bit
+  gradient — or a 16-bit mask — solid white.
+- Request bodies are capped by `api_middleware`'s `body_size_limit` (`api.py`): declared `Content-Length` is the fast
+  path, then the bytes actually received through the wrapped ASGI `receive` are counted, so chunked / header-less bodies
+  also get the 413 (`error: RequestEntityTooLarge`) instead of reaching the multipart/JSON parsers.
+
+## Static mount
+
+`Api` mounts the built frontend (`WEB_APP_DIR` = `iopaint/web_app`, a gitignored build output) at `/`. The mount is
+unconditional: `WebAppStaticFiles` answers `/` with 503 + build instructions when that dir is missing, so the backend
+**still starts** and every `/api/v1/*` route works normally.
+
+## Models and inference
+
+- Model registry: `iopaint/model/__init__.py:models` maps name → class; `ModelManager` (`iopaint/model_manager.py`)
+  scans the model dir, downloads lazily, and **serializes all inference behind a `threading.Lock`** (added to fix races
+  on shared scheduler state). Request paths therefore hand the whole blocking step — inference plus decode/encode — to
+  `await loop.run_in_executor(None, self._inpaint_blocking, ...)` (`api.py`); keep that pattern for new blocking work so
+  the event loop stays responsive.
+- Erase models upload/quantize through `iopaint/model/helper/tensors.py` (uint8 on the bus, float and the `*255`/`clamp`
+  on the device, results bit-identical to `norm_img` + `np.clip`), and CUDA's `tensor / scalar` is an approximate
+  division — divide by a 0-dim tensor instead, or a few pixel values drift by 1.
+- migan/fcf's tile-`__call__` lives in `InpaintModel._fixed_size_call` (`fixed_size`).
+- CROP strategy's per-contour crops come from `InpaintModel._crop_rects`: `hd_strategy_crop_merge` merges only
+  *overlapping* crops (union no larger than the sum of the parts) into one forward pass, because merging strokes that are
+  merely close computes extra pixels — measured 11% slower on 12MP; merged area is capped by
+  `hd_strategy_crop_merge_max_pixels` (LaMa peaks around 1GB per megapixel).
+- `HDStrategy.DYNAMIC` (`InpaintModel._dynamic_context_call` + `helper/dynamic_context.py`) keeps per-contour crops and
+  derives each margin from the mask area ratio; the ring metrics (entropy, structure-tensor coherence, gradient,
+  self-match distance) are logged and only move the pad when `alpha`/`high_pad` are configured, because a 156-box
+  ground-truth calibration found no measurable gain from 192/256 over 128. It re-runs once at 1.5× padding when the
+  paste seam scores above `seam_ratio` and the band gradient clears `seam_min_grad`; only mask ± `paste_feather` is
+  copied back. `--dynamic-context path.json` overrides `DynamicContextConfig`; the A/B recipe is
+  docs/agents/dynamic-context.md.
+- `Moebius` (`hustvl/Moebius`) is an erase-type latent-diffusion model with no text encoder: its condition is the
+  image + mask, fed as a 9-channel latent (noisy latent, mask, masked-image latent) through a vendored 0.23B student
+  UNet (`iopaint/model/moebius/`, weights `pretrained/diffusion_pytorch_model.bin` + the `PixelHacker` VAE; `timm` and
+  `einops` are direct deps only for that vendored code). Steps/CFG/strength are fixed at the upstream 20/2.5/0.99
+  instead of `config.sd_steps`, since the model was trained at 512² for 20 steps. Its λ self-attention recovers `h`/`w`
+  with `int(x.shape[1] ** 0.5)`, so `forward` itself scales the long side to 512 and replicates the short side up to a
+  square — a non-square input reaching the UNet is an `EinopsError`. The 20-step loop runs under `_cudnn_disabled()`:
+  `iopaint/__init__.py` pins `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT=1`, and this UNet touches far more convolution configs
+  than that cache holds, so each miss re-picks an algorithm (0.33 → 3.1 s per step at 64² latent, 20 steps ≈ 60 s vs
+  7 s). The flag is restored after the loop and the VAE keeps cuDNN, so peak VRAM stays ~2 GB instead of the ~4 GB that
+  disabling cuDNN globally costs.
+- `LaMa`/`AnimeLaMa` replace the traced module with `helper/lama_graph.py:build_lama_replay`, which calls the same 36
+  generator children in the same order as a plain `nn.Module` — the only way to change a traced step: the final 7x7 conv
+  runs as `conv2d(padding=3)` cropped back (16.6 → 10.2 ms at 512², interior pixels bit-identical) and the three
+  upsampling BatchNorms stay folded into the transposed-conv weights. It returns None unless a random 64² input
+  reproduces the traced output within 1e-3, so an unknown weight file keeps the plain module.
+- `--torch-compile` opts into a lazy `torch.compile` of the diffusion UNet only (`iopaint/model/torch_compile.py`):
+  CUDA sm≥7.0, plain SD/SDXL, never with `--cpu-offload`. A compile failure or any LCM LoRA use permanently returns
+  that model to eager, so the flag can't turn a request into a 500; the default path stays eager.
+
+## Plugins
+
+- Plugins are built by `iopaint/plugins/__init__.py:build_plugins` from `--enable-*` flags. Their deps
+  (`onnxruntime<=1.19.2`, `rembg[cpu]`) are **not** in `requirements.txt` — use `iopaint install-plugins-packages`.
+- `GFPGANPlugin`/`RestoreFormerPlugin` share one `RealESRGANUpscaler` and use its `RealESRGANer` as `bg_upsampler`,
+  which keeps per-call state on `self.img`/`self.output`; both therefore run `enhance` under `upscaler.lock`, and the
+  lock order is always `plugin.lock` → `upscaler.lock` (the RealESRGAN plugin only takes its own, so no cycle).
+
+## Revisions
+
+- A successful inpaint stores its canonical pixels in `RevisionCache` (`iopaint/revision_cache.py`, LRU,
+  `--revision-cache-mb`, optional zstd-compressed undo patches) and returns the hash as `X-Revision`; later `/inpaint`
+  and `/export` calls may send `revision` instead of image bytes. Keep `X-Revision` in the CORS `expose_headers` or the
+  browser cannot read it.
+- Every early `raise` after a lease is taken must stay inside `_inpaint_blocking`'s `try/finally` — except the
+  mask-size-mismatch branch, which releases explicitly; a leaked lease leaves `entry.lock` held and `pins` incremented,
+  so later requests for that revision block forever. `_begin`'s rewind path releases the same lock and pin before
+  re-raising a patch-materialization failure, and `begin_entry` returns None when the entry was evicted between `create`
+  and the call (the request then takes the single-round no-revision path).
+- The cache's lock order is always `entry.lock` then the global `_lock`: `_commit` does its LRU accounting and
+  `_trim_locked` inside its own `entry.lock`, because the latter pops `exclude.steps` while `snapshot` iterates steps
+  under that same lock.
+- An extender that changes the canvas rebuilds alpha from the old `(padding_l, padding_t)` geometry (new area opaque,
+  never resized) and passes it through `commit(alpha=...)`, so later `/export` keeps the source alpha.
+
+## Multipart forms and mask upload
+
+- `/inpaint` and `/export` are **multipart**: `image`/`mask` are file parts (`InpaintForm`/`ExportForm` in
+  `iopaint/schema.py`), `mask_strokes` travels as a JSON form field and is parsed into `InpaintRequest`, and
+  plugin/`/adjust_mask` endpoints keep their base64 JSON bodies.
+- FastAPI reads a bool that the form never carried as an **unchecked checkbox** and fills `False`
+  (`_extract_form_body`'s `infer_false_if_missing`), which overrides a schema default of `True`; the frontend never
+  sends `sd_keep_unmasked_area`, so `_inpaint_request_from_form` takes the form's real key set and drops every `bool`
+  missing from it, letting the schema default win (`zits_wireframe` and `sd_keep_unmasked_area` are the only two).
+  Without that, the `_pad_forward` composite never runs and a model that decodes the whole canvas (Moebius) replaces the
+  pixels outside the mask across the whole crop window.
+- File parts are capped at `MAX_UPLOAD_BYTES` (48MB, the bytes a 64M-char base64 field used to decode to) with a 413;
+  non-image bytes answer 400.
+- Interactive masks travel as `mask_strokes` (image-coordinate polylines, rasterized by
+  `helper.rasterize_mask_strokes` with `LINE_8` + round caps); `InpaintRequest.mask_dilate` (default 2) expands the mask
+  in `_inpaint_blocking`/`batch_inpaint` before any strategy, covering the anti-aliased rim of watermarks that would
+  otherwise survive as dots, and `_paste_mask_region` feathers outward only so the boundary does not blend the watermark
+  back in; `mask` stays as the fallback for extraMasks.
+- Request CPU work is single-pass: uploaded bytes are decoded once (`_decode_uploaded_image`), PNG/JPEG responses encode
+  straight from the ndarray (`pil_to_bytes` accepts uint8 RGB/RGBA), and `RevisionCache._commit` compares only the
+  mask-bbox region it is handed (`region=`) while byte-checking the rest, so the hint can be wrong without corrupting a
+  revision. `png_bytes_from_numpy` picks `zlib.Z_RLE` for RGB at the default level (≤1) and the default strategy for
+  RGBA and for levels 6/9 (Z_RLE ignores the level, so letting it into the small-file tier would only make files
+  bigger). Guards live in `iopaint/tests/test_webui_perf.py` (`test_inpaint_decodes_uploaded_bytes_once`,
+  `test_png_response_skips_pil_roundtrip`, `test_revision_hit_skips_source_hash`,
+  `test_display_preview_skips_composite_for_opaque_alpha`), `iopaint/tests/test_encoding_and_bounds.py`
+  (`test_compress_strategy_follows_shape`) and `iopaint/tests/test_revision_cache_diff.py`; numbers in
+  `benchmarks/test_inpaint_cpu_path.py`. Local benchmarks all go through `benchmarks/harness.py` (warmup + N rounds,
+  median/p90/cv, machine fingerprint, JSON baselines); regression gating is a same-machine `--bench-compare` ratio
+  (default 1.5×), never a hard-coded millisecond constant, and `benchmarks/` stays outside CI.
+
+## Display preview
+
+When a canonical revision exists and the result exceeds 16Mi pixels, `/inpaint` answers with a ≤16Mi JPEG display
+preview plus `X-Image-Preview: 1` and the logical size in `X-Image-Width`/`X-Image-Height` (all CORS-exposed);
+`/export`, later edits and plugin/interactive-seg inputs still read canonical pixels, never the preview bytes. A render
+whose bytes are a preview is marked `DisplayImage.preview`, and every fallback that would re-upload render bytes (the
+410 retry, export, plugin input) refuses it with `states.editSessionExpired` instead of creating a downgraded revision.
+`_display_preview_jpeg(rgb, alpha_channel, force, infos)` must be handed the decoded image's `infos` (it passes `infos`
+through to `pil_to_bytes`): decoding does not convert colour space, so dropping the ICC profile makes a browser read
+Adobe RGB numbers as sRGB and the preview goes visibly dark (~8% luminance) while `/export` stays correct.
+`test_display_preview_keeps_source_icc_profile` guards it.
