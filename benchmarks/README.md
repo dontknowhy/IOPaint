@@ -57,6 +57,27 @@ python benchmarks/run.py --bench-compare benchmarks/baselines/local.json \
 4–16Mi 的显示预览区间，warm 轮编码的是全分辨率 JPEG；canonical 像素仍在
 `RevisionCache`，`export.png.12mp` 才走 PNG 重编码。
 
+### Moebius 步数与质量（512² overture / seed 42 / P104-100）
+
+`--moebius-steps N`（或 config.json 的 `moebius_steps`）控制去噪步数，默认 20 保持逐像素一致；
+低步数是有损档，仅作显式选择。质量对照（时间随机器变化，仅作本卡参考；PSNR 为相对 20 步的 mask 内均值）：
+
+| 步数 | 时间 | 相对 20 步 | mask 内 PSNR | 视觉 |
+| --- | --- | --- | --- | --- |
+| 20 | 6.78 s | 1.0× | ∞（基准） | 位精确 |
+| 16 | 5.41 s | 1.25× | 35.3 dB | 几乎无差 |
+| 14 | 4.78 s | 1.42× | 33.6 dB | 基本无差 |
+| 12 | 4.16 s | 1.63× | 31.4 dB | 保守下限，放大才微糊 |
+| 10 | 3.53 s | 1.92× | 29.8 dB | 临界，格子发糊 |
+| 8 | 2.90 s | 2.33× | 28.3 dB | 明显糊，横杆洗淡 |
+
+同一套配置页面里也有这张表（Gradio `Dataframe`）；CLI 与 config.json 由 `moebius_steps` 字段接线。
+
+已排除的加速方向（实测均无效或变慢，勿重复尝试）：cuDNN 全局开（默认 LRU=1 快 9% 但 552px 差 1 LSB；
+循环内开慢 8.5×）、CUDA graph（replay 与 eager 同为 ~313ms、1.00×，证明 GPU kernel 是瓶颈）、
+torch.compile / channels_last / contiguous / 投影融合（均 ≤1.13× 且破坏位精确）、
+Conv3d→Conv2d（0.47–0.72×，更慢）、ONNX（同 kernel 且数值不同）。
+
 ### 参考值（2026-11-09，Xeon E3-1231 v3 / 8 线程 / 31GiB，Python 3.12.15，numpy 2.5.4，cv2 5.0.0）
 
 CPU（两次独立进程的区间，仅作数量级参考）：

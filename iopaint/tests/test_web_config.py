@@ -217,6 +217,21 @@ class TestLosslessFieldsRoundTrip:
         assert {f: saved[f] for f in self._FIELDS} == self._VALUES
 
 
+class TestMoebiusStepsRoundTrip:
+    """moebius_steps 必须原样经过页面保存，不被默认值覆盖（CLI/config 同名字段）。"""
+
+    def test_non_default_value_survives_load_and_save(
+        self, tmp_path: Path, _config_file: Path
+    ) -> None:
+        p = tmp_path / "c.json"
+        p.write_text(json.dumps({"moebius_steps": 12}), encoding="utf-8")
+        loaded = load_config(p)
+        assert loaded.moebius_steps == 12
+        save_config(**_save_kwargs(moebius_steps=loaded.moebius_steps))
+        saved = json.loads(_config_file.read_text(encoding="utf-8"))
+        assert saved["moebius_steps"] == 12
+
+
 class TestConfigFieldCoverage:
     """default_configs / save_config 形参 / save_btn.click 的 inputs 必须同时覆盖所有字段。"""
 
