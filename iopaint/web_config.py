@@ -331,27 +331,7 @@ def build_demo(config_file: Path, i18n: "gr.I18n") -> "gr.Blocks":
                     maximum=20,
                     step=1,
                 )
-                gr.Markdown(i18n("web_config.moebius_steps_quality_note"))
-                gr.Dataframe(
-                    value=[
-                        ["20", "1.0×", i18n("web_config.moebius_steps_quality_20")],
-                        ["16", "1.25×", i18n("web_config.moebius_steps_quality_16")],
-                        ["14", "1.42×", i18n("web_config.moebius_steps_quality_14")],
-                        ["12", "1.63×", i18n("web_config.moebius_steps_quality_12")],
-                        ["10", "1.92×", i18n("web_config.moebius_steps_quality_10")],
-                        ["8", "2.33×", i18n("web_config.moebius_steps_quality_8")],
-                    ],
-                    headers=[
-                        # Gradio 5.x 把 i18n() 的 I18nData 当作可翻译字符串接收（与 label 同理），
-                        # 但 headers 的静态类型是 list[str]。
-                        i18n("web_config.moebius_steps_quality_col_steps"),  # type: ignore[list-item]
-                        i18n("web_config.moebius_steps_quality_col_speed"),  # type: ignore[list-item]
-                        i18n("web_config.moebius_steps_quality_col_quality"),  # type: ignore[list-item]
-                    ],
-                    datatype=["str", "str", "str"],
-                    row_count=6,
-                    interactive=False,
-                )
+                gr.Markdown(i18n("web_config.moebius_steps_quality_table"))
 
                 no_half = gr.Checkbox(init_config.no_half, label=i18n("web_config.no_half"))
                 force_fp16 = gr.Checkbox(

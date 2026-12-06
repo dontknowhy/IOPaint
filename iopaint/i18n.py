@@ -117,24 +117,8 @@ def build_en_catalog() -> Dict[str, Any]:
                 "Crop margin (px) for hd_strategy=Crop. "
                 "Applies to erase and diffusion models."
             ),
-            "moebius_steps": (
-                "Moebius denoising steps (1-20, default 20). "
-                "20 is pixel-identical to the original; fewer steps are faster but "
-                "change the output."
-            ),
-            "moebius_steps_quality_note": (
-                "Guidance (512² image, seed 42, compared with 20 steps on P104-100): "
-                "12 steps is the conservative limit, 10 is borderline, 8 is visibly blurred."
-            ),
-            "moebius_steps_quality_col_steps": "Steps",
-            "moebius_steps_quality_col_speed": "Speed",
-            "moebius_steps_quality_col_quality": "Quality vs 20 steps",
-            "moebius_steps_quality_20": "Reference (pixel-identical)",
-            "moebius_steps_quality_16": "Almost no visible difference",
-            "moebius_steps_quality_14": "Barely visible difference",
-            "moebius_steps_quality_12": "Conservative limit; slight softening when magnified",
-            "moebius_steps_quality_10": "Borderline; lattice starts to blur",
-            "moebius_steps_quality_8": "Visibly blurred; details washed out",
+            "moebius_steps": "Moebius denoising steps (1-20, default 20; 20 is pixel-identical)",
+            "moebius_steps_quality_table": "Fewer steps are faster but change the output:\n\n| Steps | Speed | Quality |\n| --- | --- | --- |\n| 20 (default) | 1.0× | Pixel-identical |\n| 16 | 1.25× | Almost no visible difference |\n| 14 | 1.42× | Barely visible difference |\n| 12 | 1.63× | Conservative limit; slight softening when magnified |\n| 10 | 1.92× | Borderline; lattice starts to blur |\n| 8 | 2.33× | Visibly blurred; details washed out |",
             "no_half": NO_HALF_HELP,
             "force_fp16": FORCE_FP16_HELP,
             "cpu_offload": CPU_OFFLOAD_HELP,
