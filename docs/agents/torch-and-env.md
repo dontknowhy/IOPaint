@@ -22,7 +22,12 @@ no-autocast behavior via `enabled=False`.
 `torch.__version__`, `ValueError` → treated as new) only calls it on torch < 2.2, which keeps the 2.1.2 floor working.
 `torch.jit.load` keeps printing its `FutureWarning` on 2.14; it is still the only way to run the lama/zits/manga/migan
 TorchScript archives, so the warning is expected noise and is deliberately not filtered from logs.
-`iopaint/__init__.py` sets `PYTORCH_ENABLE_MPS_FALLBACK` and the torch cache env vars **before** any `import torch`
-(they must be in place before torch reads them), while `api.py` calls `torch._C._jit_override_can_fuse_on_*` /
-`_jit_set_*_fuser_enabled` / `_jit_set_profiling_mode` right after its own `import torch` (those calls need torch, so
-they cannot sit above it) and before the first model import.
+`iopaint/__init__.py` sets `PYTORCH_ENABLE_MPS_FALLBACK` and the three torch/oneDNN cache vars **before** any
+`import torch` (each is read once, lazily, at first use inside torch or oneDNN, but that "first use" is not a moment
+this code controls). The cache vars used to be hard-coded to `1`; they now use `os.environ.setdefault` with bounded
+values — `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT=256`, `LRU_CACHE_CAPACITY=32`, `ONEDNN_PRIMITIVE_CACHE_CAPACITY=32` —
+because a cap of 1 makes every distinct convolution shape re-pick a cuDNN algorithm (Moebius's 19-step loop goes from
+6.8 s to 56 s) while a bounded cap keeps RSS flat. `LRU_CACHE_CAPACITY` must stay > 0: ideep's
+`IDEEP_ENFORCE(std::atoi(pt) > 0)` throws otherwise, which is why the old value was 1 rather than 0. `api.py` calls
+`torch._C._jit_override_can_fuse_on_*` / `_jit_set_*_fuser_enabled` / `_jit_set_profiling_mode` right after its own
+`import torch` (those calls need torch, so they cannot sit above it) and before the first model import.

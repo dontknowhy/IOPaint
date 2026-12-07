@@ -57,14 +57,14 @@ NOISE_OFFSET = 0.0357
 
 @contextmanager
 def _cudnn_disabled() -> Iterator[None]:
-    """20 步去噪循环里临时关掉 cuDNN。
+    """去噪循环里临时关掉 cuDNN。
 
-    iopaint/__init__.py 把 `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT` 设成 1（避免
-    GPU 上跑模型时的 CPU 内存泄漏），而 Moebius 的 UNet 每步要用到的卷积配置数
-    远超这个缓存容量，缓存一 miss 就要重新挑算法：实测 64² latent 下单步从 0.33s
-    涨到 3.1s（20 步 60s）。这个 UNet 在 64² 上从 cuDNN 拿不到任何加速（关掉后
-    单步仍是 0.32s），所以循环内直接走 torch 的卷积实现，循环外恢复原值，VAE
-    的编解码仍用 cuDNN。
+    这是对 `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT` 的保险，不是必需：`iopaint/__init__.py`
+    默认钉 256，这个 UNet 在 64² latent 下的卷积配置数装得下，循环开着 cuDNN 实测
+    6.79s、关着 6.83s，差别在噪声里。但如果运维把它覆盖回很小的值（早期版本是 1），
+    每步几十个卷积配置全部 miss 就要重选算法：实测上限=1 时单步从 0.33s 涨到 3.1s，
+    20 步约 60s；上限 8/16 仍有 21/20s。所以这里按需关掉——这个 UNet 在 64² 上本来
+    也从 cuDNN 拿不到加速，关掉不亏。循环外恢复原值，VAE 的编解码仍用 cuDNN。
     """
     previous = torch.backends.cudnn.enabled
     torch.backends.cudnn.enabled = False

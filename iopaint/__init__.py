@@ -5,13 +5,30 @@ import ctypes
 import logging
 
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+# 下面三处是三个不同的缓存，默认上限对长跑服务来说太大，这里钉成有界值。
+# 之所以被当成「CPU 内存泄漏」，是因为缓存的键包含卷积的每种 shape，而 base.py 的
+# _pad_forward 用 pad_img_to_modulo 把每张图补到它自己的尺寸——真实流量下几乎每个
+# 请求都是一个新键，于是只填不命中，RSS 单调爬到填满为止（不是真的泄漏）。
+#   TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT: cuDNN v8 的 ExecutionPlan 表，默认 10000 条
+#     ≈2GiB，且是 static thread_local，每线程一份。实测 ~0.17MB/条，256 条≈44MB，
+#     耗时与默认值无差别。钉成 1 的代价是每个 conv 都重选算法：Moebius 的 19 步
+#     循环从 6.8s 涨到 56s（该模型因此把循环包在 _cudnn_disabled 里）；而上限 ≥64
+#     时循环开着 cuDNN 是 6.79s，关着是 6.83s。
+#   LRU_CACHE_CAPACITY: ideep 的 computation_cache，默认 1024/线程。CPU 侧真正
+#     决定 RSS 单调上升的是它：200 个不同 shape 下默认 +87MB，32 只 +4.8MB 且
+#     与默认耗时相当，1 在多变形状下慢约 9%。必须 > 0（ideep 的 IDEEP_ENFORCE
+#     会抛），所以原值才取 1 而不能取 0。
+#   ONEDNN_PRIMITIVE_CACHE_CAPACITY: oneDNN 全局 primitive cache，默认 1024。
+#     设成 1 时 CPU RSS 反而涨得更多（+145MB）、还慢 3-6%；32 是实测折中点。
+# 三者都是 torch/oneDNN 首次用到时才读一次，但那个「首次」可能早于任何可控时机，
+# 所以在 import torch 之前写进环境最稳；setdefault 让运维仍可覆盖。
+# 注意 LRU_CACHE_CAPACITY 覆盖成非正数会让 ideep 抛错。
 # https://github.com/pytorch/pytorch/issues/27971#issuecomment-1768868068
-os.environ["ONEDNN_PRIMITIVE_CACHE_CAPACITY"] = "1"
-os.environ["LRU_CACHE_CAPACITY"] = "1"
-# prevent CPU memory leak when run model on GPU
 # https://github.com/pytorch/pytorch/issues/98688#issuecomment-1869288431
 # https://github.com/pytorch/pytorch/issues/108334#issuecomment-1752763633
-os.environ["TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT"] = "1"
+os.environ.setdefault("ONEDNN_PRIMITIVE_CACHE_CAPACITY", "32")
+os.environ.setdefault("LRU_CACHE_CAPACITY", "32")
+os.environ.setdefault("TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT", "256")
 
 import warnings
 

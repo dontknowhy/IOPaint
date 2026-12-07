@@ -66,11 +66,12 @@ unconditional: `WebAppStaticFiles` answers `/` with 503 + build instructions whe
   `einops` are direct deps only for that vendored code). Steps/CFG/strength are fixed at the upstream 20/2.5/0.99
   instead of `config.sd_steps`, since the model was trained at 512² for 20 steps. Its λ self-attention recovers `h`/`w`
   with `int(x.shape[1] ** 0.5)`, so `forward` itself scales the long side to 512 and replicates the short side up to a
-  square — a non-square input reaching the UNet is an `EinopsError`. The 20-step loop runs under `_cudnn_disabled()`:
-  `iopaint/__init__.py` pins `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT=1`, and this UNet touches far more convolution configs
-  than that cache holds, so each miss re-picks an algorithm (0.33 → 3.1 s per step at 64² latent, 20 steps ≈ 60 s vs
-  7 s). The flag is restored after the loop and the VAE keeps cuDNN, so peak VRAM stays ~2 GB instead of the ~4 GB that
-  disabling cuDNN globally costs.
+  square — a non-square input reaching the UNet is an `EinopsError`. The 19-step loop runs under `_cudnn_disabled()`,
+  which is a guard against a small `TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT`, not a present necessity: the loop takes
+  6.79 s with cuDNN on and 6.83 s with it off at the default cap of 256, but at cap 1 every convolution config misses
+  and re-picks an algorithm (0.33 → 3.1 s per step at 64² latent, ~60 s for the loop; cap 8/16 still cost 21/20 s). This
+  UNet gains nothing from cuDNN at 64², so switching it off is free either way. The flag is restored after the loop and
+  the VAE keeps cuDNN, so peak VRAM stays ~2 GB instead of the ~4 GB that disabling cuDNN globally costs.
 - `LaMa`/`AnimeLaMa` replace the traced module with `helper/lama_graph.py:build_lama_replay`, which calls the same 36
   generator children in the same order as a plain `nn.Module` — the only way to change a traced step: the final 7x7 conv
   runs as `conv2d(padding=3)` cropped back (16.6 → 10.2 ms at 512², interior pixels bit-identical) and the three
