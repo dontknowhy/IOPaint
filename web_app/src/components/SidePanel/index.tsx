@@ -46,7 +46,7 @@ const SidePanel = () => {
     <Sheet open={open} modal={false}>
       <SheetTrigger
         tabIndex={-1}
-        className="z-10 outline-none absolute top-[68px] right-6 rounded-lg border bg-background"
+        className="z-10 outline-none absolute top-[68px] right-6 rounded-[var(--mx-r-sm)] border border-divider bg-card"
         hidden={open}
       >
         <Button

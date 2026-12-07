@@ -80,7 +80,7 @@ const Header = () => {
   }
 
   return (
-    <header className="h-[60px] px-6 py-4 absolute top-[0] flex justify-between items-center w-full z-20 border-b backdrop-filter backdrop-blur-md bg-background/70">
+    <header className="h-[60px] px-6 py-4 absolute top-[0] flex justify-between items-center w-full z-20 border-b border-divider backdrop-blur-[24px] backdrop-saturate-[1.8] bg-background/70">
       <div className="flex items-center gap-1">
         {serverConfig.enableFileManager ? (
           <Suspense fallback={null}>

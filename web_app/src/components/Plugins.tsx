@@ -158,7 +158,7 @@ const Plugins = () => {
   return (
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger
-        className="border rounded-lg z-10 bg-background outline-none"
+        className="border border-divider rounded-[var(--mx-r-sm)] z-10 bg-card outline-none transition-colors duration-mx2 ease-mx hover:bg-accent"
         tabIndex={-1}
       >
         <Button variant="ghost" size="icon" asChild className="p-1.5">

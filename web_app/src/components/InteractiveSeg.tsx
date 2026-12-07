@@ -17,7 +17,7 @@ const InteractiveSegConfirmActions = () => {
   }
 
   return (
-    <div className="z-10 absolute top-[68px] rounded-xl border-solid border p-[8px] left-1/2 translate-x-[-50%] flex justify-center items-center gap-[8px] bg-background">
+    <div className="z-10 absolute top-[68px] rounded-xl border-solid border p-[8px] left-1/2 translate-x-[-50%] flex justify-center items-center gap-[8px] bg-card">
       <Button
         onClick={() => {
           resetInteractiveSegState()

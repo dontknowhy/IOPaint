@@ -11,7 +11,7 @@ const ImageSize = () => {
   }
 
   return (
-    <div className="border rounded-lg px-2 py-[6px] z-10 bg-background">
+    <div className="border border-divider rounded-[var(--mx-r-sm)] px-2 py-[6px] z-10 bg-card">
       {imageWidth}x{imageHeight}
     </div>
   )

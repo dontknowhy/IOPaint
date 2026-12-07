@@ -1,0 +1,194 @@
+/* ═══════════════════════════════════════════
+   MIUIX DESIGN TOKENS
+   ═══════════════════════════════════════════
+   色值 1:1 取自 compose-miuix-ui/miuix 的 Colors.kt：
+     lightColorScheme() / darkColorScheme()
+   （第三方 miuix-console 那套 --mx-s1..s4 是把这些值按用途又叫了一遍，
+   本文件同时保留两套名字：上游原名给语义用，--mx-s1..s4 给「第几层表面」
+   这种顺序敏感的地方用。）
+
+   这里只定义「值」。让 Tailwind 的 hsl(var(--background)) 通道吃到这些色，
+   靠的是 globals.css 里那组三元组 —— 两处必须一起改。
+   ═══════════════════════════════════════════ */
+
+:root {
+  /* ── Primary ── */
+  --mx-primary: #3482ff;
+  --mx-on-primary: #ffffff;
+  --mx-primary-variant: #3482ff;
+  --mx-on-primary-variant: #aecdff;
+  --mx-primary-container: #5d9bff;
+  --mx-on-primary-container: #ffffff;
+  --mx-tertiary-container: #eaf2ff;
+  --mx-on-tertiary-container: #3482ff;
+
+  /* ── Error ── */
+  --mx-error: #e94634;
+  --mx-on-error: #ffffff;
+  --mx-error-container: #fdf6f4;
+  --mx-on-error-container: #410002;
+
+  /* ── Disabled ── */
+  --mx-disabled-primary: #c2d9ff;
+  --mx-disabled-on-primary: #f3f8ff;
+  --mx-disabled-secondary: #f0f0f0;
+  --mx-disabled-on-secondary: #fcfcfc;
+  --mx-disabled-on-surface: #b2b2b2;
+
+  /* ── Secondary ── */
+  --mx-secondary: #e6e6e6;
+  --mx-on-secondary: #ffffff;
+  --mx-secondary-variant: #f0f0f0;
+  --mx-on-secondary-variant: #303030;
+  --mx-secondary-container: #f0f0f0;
+  --mx-on-secondary-container: #a9a9a9;
+
+  /* ── Background / Surface ── */
+  --mx-background: #ffffff;
+  --mx-on-background: #000000;
+  --mx-on-background-variant: #8c93b0;
+  --mx-surface: #f7f7f7;
+  --mx-on-surface: #000000;
+  --mx-surface-variant: #ffffff;
+  --mx-on-surface-secondary: rgba(0, 0, 0, 0.8);
+  --mx-on-surface-variant-summary: rgba(0, 0, 0, 0.6);
+  --mx-on-surface-variant-actions: rgba(0, 0, 0, 0.4);
+  --mx-surface-container: #ffffff;
+  --mx-on-surface-container: #000000;
+  --mx-on-surface-container-variant: #959595;
+  --mx-surface-container-high: #f0f0f0;
+  --mx-on-surface-container-high: #a2a2a2;
+  --mx-surface-container-highest: #e8e8e8;
+  --mx-on-surface-container-highest: #000000;
+
+  /* ── Outline ── */
+  --mx-outline: #d9d9d9;
+  --mx-divider: #e0e0e0;
+  --mx-window-dimming: rgba(0, 0, 0, 0.3);
+
+  /* ── Slider ── */
+  --mx-slider-key-point: rgba(163, 179, 205, 0.3);
+  --mx-slider-key-point-fg: #6eb5ff;
+  --mx-slider-background: rgba(0, 0, 0, 0.06);
+
+  /* ── 顺序敏感的表面别名（miuix-console 的叫法）──
+     s1 最沉（页面底/侧栏），s4 最浮（下拉层）。 */
+  --mx-s1: #f7f7f7; /* surface */
+  --mx-s2: #ffffff; /* surfaceContainer */
+  --mx-s3: #f0f0f0; /* surfaceContainerHigh */
+  --mx-s4: #e8e8e8; /* surfaceContainerHighest */
+  --mx-field: #f0f0f0; /* secondaryContainer */
+  /* 页面底纹的圆点色。Miuix 说平面不许渐变，但点阵是「纹理」不是渐变：
+     它给纯色底一个尺度参照，图片和浮层才不会漂在色块上。 */
+  --mx-dot: rgba(0, 0, 0, 0.24);
+  --mx-s-hover: rgba(0, 0, 0, 0.04);
+  --mx-s-active: rgba(0, 0, 0, 0.07);
+
+  /* ── 语义点缀色（不参与明暗主题切换）── */
+  --mx-green: #34d399;
+  --mx-amber: #fbbf24;
+  --mx-blue: #60a5fa;
+
+  /* ── Radius ──
+     miuix 全局 cornerRadius=16，按钮/卡片/输入框/对话框统一。 */
+  --mx-r: 16px;
+  --mx-r-sm: 12px;
+  --mx-r-xs: 8px;
+  --mx-r-pill: 9999px;
+
+  /* ── Shadow ── */
+  --mx-sh1: 0 1px 4px rgba(0, 0, 0, 0.08);
+  --mx-sh2: 0 4px 16px rgba(0, 0, 0, 0.06);
+  --mx-sh3: 0 8px 32px rgba(0, 0, 0, 0.08);
+  --mx-glow: 0 0 0 1px rgba(52, 130, 255, 0.06),
+    0 2px 12px rgba(52, 130, 255, 0.04);
+
+  /* ── Motion ──
+     spring 只给 Switch/Thumb 这类有物理回弹的位移，其余一律 ease。 */
+  --mx-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --mx-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --mx-d1: 100ms;
+  --mx-d2: 200ms;
+  --mx-d3: 320ms;
+
+  /* ── Typography ──
+     字体沿用工程里已在用的 Inter，不引外链。 */
+  --mx-font: "Inter", "system-ui", -apple-system, "PingFang SC", "Noto Sans SC",
+    sans-serif;
+  --mx-mono: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+}
+
+/* ═══ DARK ═══
+   注意 darkColorScheme 的 surface = 纯黑、background = #242424：
+   Miuix 是「卡片比页面更深」的下沉式层次，跟常见的「卡片更亮」相反。 */
+[data-theme="dark"] {
+  --mx-primary: #277af7;
+  --mx-on-primary: #ffffff;
+  --mx-primary-variant: #0073dd;
+  --mx-on-primary-variant: #99c7f1;
+  --mx-primary-container: #338fe4;
+  --mx-on-primary-container: #ffffff;
+  --mx-tertiary-container: #2b3b54;
+  --mx-on-tertiary-container: #4788ff;
+
+  --mx-error: #f12522;
+  --mx-on-error: #ffffff;
+  --mx-error-container: #2e0603;
+  --mx-on-error-container: #ffdad6;
+
+  --mx-disabled-primary: #253e64;
+  --mx-disabled-on-primary: #677993;
+  --mx-disabled-secondary: #3f3f3f;
+  --mx-disabled-on-secondary: #797979;
+  --mx-disabled-on-surface: #666666;
+
+  --mx-secondary: #505050;
+  --mx-on-secondary: #ffffff;
+  --mx-secondary-variant: #434343;
+  --mx-on-secondary-variant: #d9d9d9;
+  --mx-secondary-container: #434343;
+  --mx-on-secondary-container: #7c7c7c;
+
+  --mx-background: #242424;
+  --mx-on-background: rgba(255, 255, 255, 0.9);
+  --mx-on-background-variant: #787e96;
+  --mx-surface: #000000;
+  --mx-on-surface: #f2f2f2;
+  --mx-surface-variant: #242424;
+  --mx-on-surface-secondary: rgba(255, 255, 255, 0.8);
+  --mx-on-surface-variant-summary: rgba(255, 255, 255, 0.5);
+  --mx-on-surface-variant-actions: rgba(255, 255, 255, 0.4);
+  --mx-surface-container: #242424;
+  --mx-on-surface-container: rgba(255, 255, 255, 0.9);
+  --mx-on-surface-container-variant: #737373;
+  --mx-surface-container-high: #292929;
+  --mx-on-surface-container-high: #666666;
+  --mx-surface-container-highest: #2d2d2d;
+  --mx-on-surface-container-highest: #e9e9e9;
+
+  --mx-outline: #404040;
+  --mx-divider: #393939;
+  --mx-window-dimming: rgba(0, 0, 0, 0.6);
+
+  --mx-slider-key-point: rgba(122, 138, 166, 0.3);
+  --mx-slider-key-point-fg: #5daaff;
+  --mx-slider-background: rgba(255, 255, 255, 0.15);
+
+  --mx-s1: #1c1c1c;
+  --mx-s2: #242424;
+  --mx-s3: #292929;
+  --mx-s4: #2d2d2d;
+  --mx-field: #434343;
+  --mx-dot: rgba(255, 255, 255, 0.3);
+  --mx-s-hover: rgba(255, 255, 255, 0.04);
+  --mx-s-active: rgba(255, 255, 255, 0.07);
+
+  /* 深色下纯黑投影几乎看不见，Miuix 给浮层补一道顶部高光内阴影，
+     这也是「卡片浮起来」的唯一线索 —— 别删。 */
+  --mx-sh1: 0 1px 4px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --mx-sh2: 0 4px 16px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --mx-sh3: 0 8px 32px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --mx-glow: 0 0 0 1px rgba(39, 122, 247, 0.08),
+    0 2px 12px rgba(39, 122, 247, 0.06);
+}

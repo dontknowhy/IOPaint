@@ -57,7 +57,7 @@ const DiffusionProgress = () => {
 
   return (
     <div
-      className="z-10 fixed bg-background w-[220px] left-1/2 -translate-x-1/2 top-[68px] h-[32px] flex justify-center items-center gap-[18px] border-[1px] border-[solid] rounded-[14px] pl-[8px] pr-[8px]"
+      className="z-10 fixed bg-card w-[220px] left-1/2 -translate-x-1/2 top-[68px] h-[32px] flex justify-center items-center gap-[18px] border border-solid border-divider rounded-[var(--mx-r-sm)] pl-[8px] pr-[8px] shadow-mx-1"
       style={{
         visibility: isConnected && isInpainting && isSD ? "visible" : "hidden",
       }}

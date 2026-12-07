@@ -31,6 +31,23 @@
   `tooltip`, ...); Editor/FileManager/Settings compose them instead of hand-rolling controls. Vitest covers the
   framework-agnostic logic only (`src/lib/*.test.ts`: i18n, states, utils, touchGesture); component behaviour is
   covered by `iopaint/tests/test_webui.py`, which drives the built UI (docs/agents/playwright.md).
+- The visual language is Miuix (Xiaomi HyperOS), imported as a token layer rather than a component library:
+  `src/miuix/tokens.css` holds the authoritative `--mx-*` palette copied 1:1 from upstream `Colors.kt`
+  (`lightColorScheme`/`darkColorScheme`), and `globals.css` remaps those same values into the HSL channel triplets
+  Tailwind reads (`--background`, `--primary`, ...) under `:root` / `[data-theme='dark']`. **Both files carry the same
+  colors; changing a color means changing both.** `--mx-field` (upstream `secondaryContainer`) is the fill under
+  borderless controls (input/textarea/select/upload zone) — `--secondary` is the switch track and is too bright for
+  that in dark. Theme is `next-themes`' `data-theme` attribute on `<html>`, so plain CSS can branch on it too;
+  `tailwind.config.js` exposes `shadow-mx-1..3`, `ease-mx`/`ease-mx-spring` and `duration-mx1..3` for the motion side.
+  Miuix forbids gradients on flat surfaces and wants only Switch/Slider to spring. The page background is the one
+  deliberate exception: `App.tsx`'s `<main>` carries `.mx-dot-grid` (globals.css), a 20px 1px-dot `radial-gradient`
+  whose color is `--mx-dot`, because a flat fill leaves the canvas and floating panels without a scale reference.
+  `--background` is deliberately not the upstream `background`: in dark it is upstream's `surface` (`#000000`), while
+  the upstream `background` (`#242424`) becomes `--card`. A photo editor wants maximum contrast behind the image, and
+  the raised surfaces (header, toolbar, side panel, chips) need a layer to sit on. So: page = black, floating = card,
+  popover/menus = `--mx-s4`. Anything using `bg-background` on a floating block would sink into the page — use
+  `bg-card` for those.
+  Element sizes and DOM structure stay as they are: `test_webui.py` selects by role, `aria-*` and lucide class names.
 - The display canvas is capped by `IMAGE_CANVAS_MAX_PIXELS` (16Mi), so `ctx.setTransform` maps image coordinates onto a
   smaller bitmap that CSS stretches back to the original size. Take the transform from `fitCanvasBitmap` (`lib/utils.ts`),
   never from a single uniform scale: when the bitmap size rounds up but the drawn rect stays `width*scale`, the last row

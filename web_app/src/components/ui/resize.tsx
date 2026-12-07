@@ -156,7 +156,7 @@ const ResizeInfoBar = ({
   return (
     <div
       className={twMerge(
-        "border absolute pointer-events-auto px-2 py-1 rounded-full bg-background",
+        "border absolute pointer-events-auto px-2 py-1 rounded-full bg-card",
         "origin-top-left top-0 left-0",
         className
       )}

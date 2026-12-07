@@ -331,8 +331,10 @@ function SettingsDialogContent() {
           >
             <div
               className={cn([
-                info.name === model.name ? "bg-muted" : "hover:bg-muted",
-                "rounded-md px-2 py-2",
+                info.name === model.name
+                  ? "bg-primary/10 text-primary"
+                  : "hover:bg-accent",
+                "rounded-md px-2 py-2 transition-colors duration-mx2 ease-mx",
                 "cursor-default",
               ])}
             >
@@ -390,7 +392,7 @@ function SettingsDialogContent() {
                 {t("settings.modelType.otherDiffusion")}
               </TabsTrigger>
             </TabsList>
-            <ScrollArea className="h-[240px] w-full mt-2 outline-none border rounded-lg">
+            <ScrollArea className="h-[240px] w-full mt-2 outline-none border border-divider rounded-[var(--mx-r-sm)]">
               <TabsContent value={MODEL_TYPE_INPAINT}>
                 {renderModelList([MODEL_TYPE_INPAINT])}
               </TabsContent>
@@ -640,7 +642,7 @@ function SettingsDialogContent() {
             {/* <AlertDialogDescription> */}
             <div className="flex flex-col justify-center items-center gap-4">
               <div role="status">
-                <Spinner className="w-8 h-8 text-gray-200 dark:text-gray-600" />
+                <Spinner className="w-8 h-8 text-muted" />
                 <span className="sr-only">{t("settings.loading")}</span>
               </div>
 
@@ -681,8 +683,12 @@ function SettingsDialogContent() {
                   variant="ghost"
                   onClick={() => setTab(item)}
                   className={cn(
-                    tab === item ? "bg-muted " : "hover:bg-muted",
-                    "justify-start"
+                    "relative justify-start overflow-visible",
+                    tab === item
+                      ? "bg-primary/10 text-primary hover:bg-primary/10 hover:text-primary"
+                      : "hover:bg-accent",
+                    "before:absolute before:left-0 before:h-[18px] before:w-[3px] before:rounded-full before:bg-primary before:transition-opacity before:duration-mx2",
+                    tab === item ? "before:opacity-100" : "before:opacity-0"
                   )}
                 >
                   {t(TAB_LABEL_KEYS[item])}

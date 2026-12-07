@@ -1,3 +1,5 @@
+@import "./miuix/tokens.css";
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -40,67 +42,104 @@ html { font-family: "Inter", "system-ui"; overflow: hidden; }
   stroke-width: 1px;
 }
 
+/* 页面底纹：20px 网格的 1px 圆点，颜色走 --mx-dot 随主题换。
+   没了它，纯色底会让画布和浮层失去尺度参照（对比度塌成一片）。 */
+.mx-dot-grid {
+  background-image: radial-gradient(
+    circle at 1px 1px,
+    var(--mx-dot) 1px,
+    transparent 0
+  );
+  background-size: 20px 20px;
+  background-repeat: repeat;
+}
+
+/* ── Miuix → Tailwind 通道映射 ────────────────────────────────────
+   Tailwind 那套 `hsl(var(--x))` 只吃 HSL 三元组，喂不进 hex/rgba，
+   所以这里把 src/miuix/tokens.css 的色值换算成三元组再声明一遍。
+   改色时两个文件必须一起改，对应关系写在右边注释里。 */
 @layer base {
   :root {
+    /* background / onBackground */
     --background: 0 0% 100%;
-    --foreground: 224 71.4% 4.1%;
+    --foreground: 0 0% 0%;
 
+    /* surfaceContainer / onSurfaceContainer */
     --card: 0 0% 100%;
-    --card-foreground: 224 71.4% 4.1%;
- 
-    --popover: 0 0% 100%;
-    --popover-foreground: 224 71.4% 4.1%;
- 
-    --primary: 48 100.0% 50.0%;
-    --primary-foreground: 210 20% 98%;
- 
-    --secondary: 220 14.3% 95.9%;
-    --secondary-foreground: 220.9 39.3% 11%;
- 
-    --muted: 220 14.3% 95.9%;
-    --muted-foreground: 220 8.9% 46.1%;
- 
-    --accent: 220 14.3% 95.9%;
-    --accent-foreground: 220.9 39.3% 11%;
- 
-    --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 210 20% 98%;
+    --card-foreground: 0 0% 0%;
 
-    --border: 220 13% 91%;
-    --input: 220 13% 91%;
-    --ring: 224 71.4% 4.1%;
- 
-    --radius: 0.5rem;
+    /* surfaceContainerHighest / onSurfaceContainerHighest */
+    --popover: 0 0% 91%;
+    --popover-foreground: 0 0% 0%;
+
+    /* primary / onPrimary */
+    --primary: 217 100% 60.2%;
+    --primary-foreground: 0 0% 100%;
+
+    /* secondary / onSecondaryVariant */
+    --secondary: 0 0% 90.2%;
+    --secondary-foreground: 0 0% 18.8%;
+
+    /* muted = surfaceContainerHigh；muted-foreground = onSurfaceVariantSummary
+       （0x99000000 压在白底上 ≈ #666666） */
+    --muted: 0 0% 94.1%;
+    --muted-foreground: 0 0% 40%;
+    /* secondaryContainer —— 输入框/上传区这类「填充式控件」的底色 */
+    --field: 0 0% 94.1%;
+
+    /* accent 是 hover/focus 底色。浅色下 hover 要「变深」才看得见，
+       所以它比 muted(#f0f0f0) 和 popover(#e8e8e8) 都深一档，不是直译值 */
+    --accent: 0 0% 88%;
+    --accent-foreground: 0 0% 0%;
+
+    /* error / onError */
+    --destructive: 6 80.4% 55.9%;
+    --destructive-foreground: 0 0% 100%;
+
+    /* outline / dividerLine */
+    --border: 0 0% 85.1%;
+    --divider: 0 0% 87.8%;
+    --input: 0 0% 85.1%;
+    --ring: 217 100% 60.2%;
+
+    /* miuix 全局 cornerRadius=16 → lg=16 / md=14 / sm=12 */
+    --radius: 1rem;
   }
- 
+
+  /* darkColorScheme 的层次是「卡片比页面更沉」：background #242424、
+     surface 纯黑。这里保持同一套映射名，只换值。 */
   [data-theme='dark'] {
-    --background: 240 10% 3.9%;
-    --foreground: 0 0% 98%;
- 
-    --card: 224 71.4% 4.1%;
-    --card-foreground: 210 20% 98%;
- 
-    --popover: 240 10% 3.9%;
-    --popover-foreground: 0 0% 98%;;
- 
-    --primary: 48 100.0% 50.0%;
-    --primary-foreground: 220.9 39.3% 11%;
- 
-    --secondary: 240 3.7% 15.9%;
-    --secondary-foreground: 0 0% 98%;
- 
-    --muted: 240 3.7% 15.9%;
-    --muted-foreground: 240 5% 64.9%;
- 
-    --accent: 240 3.7% 15.9%;
-    --accent-foreground: 0 0% 98%;
- 
-    --destructive: 0 62.8% 30.6%;
-    --destructive-foreground: 0 85.7% 97.3%;
- 
-    --border: 240 3.7% 15.9%;
-    --input: 240 3.7% 15.9%;
-    --ring: 240 4.9% 83.9%;
+    /* 页面底 = Miuix 深色的 `surface`(#000000)，不是 `background`(#242424)：
+       画布区是「内容承载面」，纯黑给图片最高对比度，浮层再用 #1c1c1c/#242424 叠上去。 */
+    --background: 0 0% 0%;
+    --foreground: 0 0% 94.9%;
+
+    --card: 0 0% 14.1%;
+    --card-foreground: 0 0% 94.9%;
+
+    --popover: 0 0% 17.6%;
+    --popover-foreground: 0 0% 91.4%;
+
+    --primary: 216 92.9% 56.1%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 0 0% 31.4%;
+    --secondary-foreground: 0 0% 85.1%;
+
+    --muted: 0 0% 16.1%;
+    --muted-foreground: 0 0% 58%;
+    --field: 0 0% 26.3%;
+
+    --accent: 0 0% 23%;
+    --accent-foreground: 0 0% 94.9%;
+
+    --destructive: 1 88.1% 53.9%;
+    --destructive-foreground: 0 0% 100%;
+
+    --border: 0 0% 25.1%;
+    --divider: 0 0% 22.4%;
+    --input: 0 0% 25.1%;
+    --ring: 216 92.9% 56.1%;
   }
 }
  

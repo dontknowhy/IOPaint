@@ -2171,7 +2171,7 @@ export default function Editor(props: EditorProps) {
         // 拦 Chrome/Android 的长按菜单，-webkit-touch-callout 拦 iOS 的 callout，
         // select-none 拦长按选中文本
         onContextMenu={(event) => event.preventDefault()}
-        className="fixed flex flex-wrap max-w-[calc(100vw-1rem)] bottom-5 border px-4 py-2 rounded-[3rem] gap-x-8 gap-y-2 items-center justify-center backdrop-filter backdrop-blur-md bg-background/70 select-none [-webkit-touch-callout:none]"
+        className="fixed flex flex-wrap max-w-[calc(100vw-1rem)] bottom-5 border border-divider px-4 py-2 rounded-[var(--mx-r)] gap-x-8 gap-y-2 items-center justify-center backdrop-blur-[24px] backdrop-saturate-[1.8] bg-background/70 shadow-mx-3 select-none [-webkit-touch-callout:none]"
       >
         <Slider
           className="w-48"

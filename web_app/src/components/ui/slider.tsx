@@ -16,12 +16,12 @@ const Slider = React.forwardRef<
     tabIndex={-1}
     {...props}
   >
-    <SliderPrimitive.Track className="relative h-1.5 w-full grow overflow-hidden rounded-full bg-primary/20 data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50">
-      <SliderPrimitive.Range className="absolute h-full bg-primary data-[disabled]:cursor-not-allowed " />
+    <SliderPrimitive.Track className="relative h-1 w-full grow overflow-hidden rounded-full bg-[var(--mx-slider-background)] data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50">
+      <SliderPrimitive.Range className="absolute h-full rounded-full bg-primary data-[disabled]:cursor-not-allowed" />
     </SliderPrimitive.Track>
     <SliderPrimitive.Thumb
       tabIndex={-1}
-      className="block h-4 w-4 rounded-full border border-primary/60 bg-background shadow transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring data-[disabled]:cursor-not-allowed"
+      className="block h-[18px] w-[18px] rounded-full border-0 bg-primary shadow-[0_1px_4px_rgba(0,0,0,0.25)] transition-transform duration-mx2 ease-mx-spring hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 data-[disabled]:cursor-not-allowed"
     />
   </SliderPrimitive.Root>
 ))
