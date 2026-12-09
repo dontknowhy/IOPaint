@@ -31,6 +31,7 @@ from iopaint.runtime import (
 from iopaint.schema import (
     InteractiveSegModel,
     Device,
+    HDStrategy,
     RealESRGANModel,
     RemoveBGModel,
     ExportFormat,
@@ -354,6 +355,11 @@ def start(
         help=cli_text("cli.help.export_webp_lossy"),
         rich_help_panel=cli_text("cli.panel.export"),
     ),
+    hd_strategy: HDStrategy = Option(
+        HDStrategy.CROP,
+        help=cli_text("cli.help.hd_strategy"),
+        rich_help_panel=cli_text("cli.panel.hd"),
+    ),
     hd_strategy_crop_margin: int = Option(
         128,
         help=cli_text("cli.help.hd_strategy_crop_margin"),
@@ -567,6 +573,7 @@ def start(
         stateless_lossless=stateless_lossless,
         wire_format=cast(Literal["png", "webp"], wire_format),
         empty_cache_after_inpaint=empty_cache_after_inpaint,
+        hd_strategy=hd_strategy,
         hd_strategy_crop_margin=hd_strategy_crop_margin,
         hd_strategy_crop_merge=hd_strategy_crop_merge,
         hd_strategy_crop_merge_max_pixels=hd_strategy_crop_merge_max_pixels,

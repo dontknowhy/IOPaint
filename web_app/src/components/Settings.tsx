@@ -32,6 +32,8 @@ import {
   AlertDialogHeader,
 } from "./ui/alert-dialog"
 import {
+  HD_STRATEGY_FOLLOW_SERVER,
+  HD_STRATEGY_OPTIONS,
   MODEL_TYPE_DIFFUSERS_SD,
   MODEL_TYPE_DIFFUSERS_SDXL,
   MODEL_TYPE_DIFFUSERS_SDXL_INPAINT,
@@ -515,6 +517,43 @@ function SettingsDialogContent() {
             </FormItem>
           )}
         />
+
+        <Separator />
+
+        <div className="flex items-center justify-between">
+          <div className="space-y-0.5">
+            <Label>{t("settings.hdStrategy")}</Label>
+            <p className="text-[0.8rem] text-muted-foreground">
+              {t("settings.hdStrategyDesc")}
+            </p>
+          </div>
+          <Select
+            value={settings.hdStrategy || HD_STRATEGY_FOLLOW_SERVER}
+            onValueChange={(value) =>
+              updateSettings({
+                hdStrategy: value === HD_STRATEGY_FOLLOW_SERVER ? "" : value,
+              })
+            }
+          >
+            <SelectTrigger className="w-auto">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent align="end">
+              <SelectGroup>
+                <SelectItem value={HD_STRATEGY_FOLLOW_SERVER}>
+                  {t("settings.hdStrategyFollowServer", {
+                    strategy: serverConfig?.hdStrategy ?? "Crop",
+                  })}
+                </SelectItem>
+                {HD_STRATEGY_OPTIONS.map((strategy) => (
+                  <SelectItem key={strategy} value={strategy}>
+                    {strategy}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </div>
       </div>
     )
   }

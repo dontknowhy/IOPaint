@@ -7,6 +7,12 @@
   instead of being spread into state.
 - `web_app/src/lib/api.ts` is a single axios instance whose response interceptor converts errors into the user-facing
   message (`getErrorMessage`). `API_ENDPOINT` is `VITE_BACKEND + "/api/v1"` in dev and `/api/v1` in production builds.
+- Settings that mirror a server-side default send an **empty string** rather than a duplicated constant:
+  `settings.hdStrategy` is `""` for "follow server" (`HD_STRATEGY_FOLLOW_SERVER` in `lib/const.ts` is the Radix
+  `SelectItem` sentinel, because Radix rejects an empty `value`; the change handler maps it back to `""`), and
+  `Api._inpaint_blocking` resolves the blank to `config.hd_strategy`. `/api/v1/server-config` echoes that default as
+  `hdStrategy` so the option label can show the live value. Adding such a field still needs the key in `defaultValues`
+  (`pickKnownKeys` filters on it) and in both locale catalogs.
 - Locales: `web_app/src/lib/i18n.ts` registers every `../locales/*.json` through
   `import.meta.glob(..., { eager: true })`, so a new language needs no registry edit (`SUPPORTED_LOCALES` is the
   sorted key list, `DEFAULT_LOCALE` is `en`); detection order is `localStorage["IOPAINT_LOCALE"]` → `navigator`, every

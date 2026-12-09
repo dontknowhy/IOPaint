@@ -113,6 +113,11 @@ def build_en_catalog() -> Dict[str, Any]:
                 "Empty CUDA cache after each inpainting. "
                 "Disabled by default for faster repeated inference."
             ),
+            "hd_strategy": (
+                "Default HD strategy for requests that do not pick one. "
+                "Crop reuses one fixed margin; Dynamic sizes the window per "
+                "mask contour. The WebUI can override this per request."
+            ),
             "hd_strategy_crop_margin": (
                 "Crop margin (px) for hd_strategy=Crop. "
                 "Applies to erase and diffusion models."
@@ -234,6 +239,8 @@ def build_en_cli_catalog() -> Dict[str, Any]:
                 "export_webp_lossless": "Encode WebP exports losslessly",
                 "export_webp_lossy": "Encode WebP exports lossy (uses "
                 "--export-quality)",
+                "hd_strategy": "Default HD strategy: Original, Resize, Crop or "
+                "Dynamic. Applies when a request does not pick one",
                 "hd_strategy_crop_margin": "Crop margin in pixels around the mask box "
                 "when hd_strategy=Crop",
                 "hd_strategy_crop_merge": "Merge overlapping crops into one pass "

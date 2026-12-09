@@ -12,6 +12,7 @@ mimetypes.add_type("text/css", ".css")
 
 from iopaint.schema import (
     Device,
+    HDStrategy,
     InteractiveSegModel,
     RemoveBGModel,
     RealESRGANModel,
@@ -67,6 +68,7 @@ default_configs = dict(
     export_png_compress_level=1,
     export_webp_lossless=True,
     empty_cache_after_inpaint=False,
+    hd_strategy=HDStrategy.CROP,
     hd_strategy_crop_margin=128,
     moebius_steps=20,
     enable_interactive_seg=False,
@@ -134,6 +136,7 @@ def save_config(
     export_png_compress_level,
     export_webp_lossless,
     empty_cache_after_inpaint,
+    hd_strategy,
     hd_strategy_crop_margin,
     moebius_steps,
     enable_interactive_seg,
@@ -318,6 +321,11 @@ def build_demo(config_file: Path, i18n: "gr.I18n") -> "gr.Blocks":
                     init_config.empty_cache_after_inpaint,
                     label=i18n("web_config.empty_cache_after_inpaint"),
                 )
+                hd_strategy = gr.Dropdown(
+                    [it.value for it in HDStrategy],
+                    value=init_config.hd_strategy,
+                    label=i18n("web_config.hd_strategy"),
+                )
                 hd_strategy_crop_margin = gr.Number(
                     value=init_config.hd_strategy_crop_margin,
                     precision=0,
@@ -482,6 +490,7 @@ def build_demo(config_file: Path, i18n: "gr.I18n") -> "gr.Blocks":
                 export_png_compress_level,
                 export_webp_lossless,
                 empty_cache_after_inpaint,
+                hd_strategy,
                 hd_strategy_crop_margin,
                 moebius_steps,
                 enable_interactive_seg,

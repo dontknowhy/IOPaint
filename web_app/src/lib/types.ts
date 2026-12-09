@@ -28,6 +28,8 @@ export interface ServerConfig {
   disableModelSwitch: boolean
   isDesktop: boolean
   samplers: string[]
+  // 服务端 config.json 的默认 HD 策略（Crop/Dynamic/...），「跟随服务端」时用它
+  hdStrategy: string
   // 显存不足触发自动回退时后端给的提示，非空则 toast 给用户
   deviceNotice?: string | null
 }

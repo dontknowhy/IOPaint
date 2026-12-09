@@ -644,6 +644,7 @@ class Api:
             disableModelSwitch=False,
             isDesktop=False,
             samplers=self.api_samplers(),
+            hdStrategy=self.config.hd_strategy.value,
             deviceNotice=self.model_manager.device_notice,
         )
 
@@ -835,6 +836,10 @@ class Api:
         revision 命中时**忽略上传的图片字节**，直接在当前 canonical 像素上
         继续推理；未命中才回退到旧路径，并在日志里写明三类原因。
         """
+        # hd_strategy 留空 = 跟随服务端 config.json（WebUI 的「跟随服务端」选项）；
+        # 显式值优先，批处理 `iopaint run --config` 因此不受影响。
+        if not req.hd_strategy:
+            req.hd_strategy = self.config.hd_strategy
         # 裁剪边距以服务端 config.json 为准（前端下发的是常量，不暴露给用户）
         req.hd_strategy_crop_margin = self.config.hd_strategy_crop_margin
         req.hd_strategy_crop_merge = self.config.hd_strategy_crop_merge

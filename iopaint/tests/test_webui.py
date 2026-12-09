@@ -1157,6 +1157,87 @@ class TestCv2FlagRequest:
         ctx.close()
 
 
+class TestHdStrategyRequest:
+    """设置面板里的 HD 策略 → `/inpaint` 请求体里的 `hd_strategy`。
+
+    空串表示「跟随服务端」：`config.json` 的 `hd_strategy` 由后端
+    `_inpaint_blocking` 落到请求上，前端不写死 Crop。这条链路的两半（前端发空串、
+    后端填默认值）分别在 states.test.ts 与 test_hd_strategy.py 里守，这里守
+    「下拉框选了之后真的进了请求体」。
+    """
+
+    def _capture_payload(
+        self,
+        browser_instance: Any,
+        iopaint_server: Any,
+        tmp_path: Path,
+        strategy: str | None,
+    ) -> dict:
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+        if strategy is not None:
+            pg.keyboard.press("s")
+            expect(pg.get_by_role("heading", name="Settings")).to_be_visible(
+                timeout=3000
+            )
+            pg.get_by_role("button", name="General").click()
+            trigger = pg.locator("button").filter(has_text="Follow server")
+            expect(trigger).to_be_visible(timeout=3000)
+            trigger.click()
+            pg.get_by_role("option", name=strategy, exact=True).click()
+            expect(pg.locator("button").filter(has_text=strategy)).to_be_visible(
+                timeout=3000
+            )
+            # Radix Select 关闭动画期间 body 带 pointer-events:none，紧接着关
+            # 对话框会有概率把它一直留在 none（语言下拉同样能复现，属既有行为）。
+            # 等一帧稳定后再关。
+            pg.wait_for_timeout(1000)
+            # 用 s 热键关闭而不是 Escape：与 TestManualInpainting 走同一条
+            # 已知可用的关窗路径
+            pg.keyboard.press("s")
+            expect(pg.get_by_role("heading", name="Settings")).to_be_hidden(
+                timeout=3000
+            )
+            _wait_interactive(pg)
+
+        captured: dict = {}
+
+        def capture(route: Any) -> None:
+            captured["request"] = route.request
+            route.abort()
+
+        pg.route("**/inpaint", capture)
+        _upload_image(pg, tmp_path)
+        _draw_stroke(pg)
+
+        deadline = time.time() + 8
+        while time.time() < deadline and "request" not in captured:
+            pg.wait_for_timeout(200)
+        pg.unroute("**/inpaint")
+
+        assert "request" in captured, "画完一笔却没有发出 /inpaint 请求"
+        payload = _inpaint_payload(captured["request"])
+        ctx.close()
+        return payload
+
+    def test_default_sends_empty_string_to_follow_server(
+        self, browser_instance: Any, iopaint_server: Any, tmp_path: Path
+    ) -> None:
+        payload = self._capture_payload(
+            browser_instance, iopaint_server, tmp_path, None
+        )
+
+        assert payload["hd_strategy"] == "", payload["hd_strategy"]
+
+    def test_selecting_dynamic_changes_payload(
+        self, browser_instance: Any, iopaint_server: Any, tmp_path: Path
+    ) -> None:
+        payload = self._capture_payload(
+            browser_instance, iopaint_server, tmp_path, "Dynamic"
+        )
+
+        assert payload["hd_strategy"] == "Dynamic", payload["hd_strategy"]
+
+
 class TestManualInpainting:
     """General 页的 Enable manual inpainting 开关：打开后画笔不再自动打
     /inpaint，Shift+R 才触发（编辑器里的手动模式热键契约）。"""

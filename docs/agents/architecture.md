@@ -140,6 +140,11 @@ unconditional: `WebAppStaticFiles` answers `/` with 503 + build instructions whe
   pixels outside the mask across the whole crop window.
 - File parts are capped at `MAX_UPLOAD_BYTES` (48MB, the bytes a 64M-char base64 field used to decode to) with a 413;
   non-image bytes answer 400.
+- The same extractor treats an **empty string** form value as absent (`_get_multidict_value` returns `None` for
+  `value == ""`), so a field whose blank value is meaningful cannot rely on a non-blank default. `InpaintForm.hd_strategy`
+  therefore defaults to `""` (matching what FastAPI already produces for a blank part), while `InpaintParams.hd_strategy`
+  keeps `Crop` for `InpaintRequest` built directly by batch mode. `_inpaint_blocking` resolves a blank to
+  `config.hd_strategy`, so a browser request that sends nothing or an empty string follows `config.json`.
 - Interactive masks travel as `mask_strokes` (image-coordinate polylines, rasterized by
   `helper.rasterize_mask_strokes` with `LINE_8` + round caps); `InpaintRequest.mask_dilate` (default 2) expands the mask
   in `_inpaint_blocking`/`batch_inpaint` before any strategy, covering the anti-aliased rim of watermarks that would

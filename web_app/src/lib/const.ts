@@ -45,7 +45,14 @@ export const SHORTCUT_KEY_CHANGE_BRUSH_SIZE = "Alt"
 /** FileManager 对话框里「掩膜目录」这个 tab 的标识，Header 选文件时要认它 */
 export const MASK_TAB = "mask"
 
-export const HD_STRATEGY = "Crop"
+// HD 策略的候选值。`settings.hdStrategy` 用空串代表「跟随服务端」
+// （config.json 的 hd_strategy，由 `_inpaint_blocking` 落到请求上）；其余值直接
+// 作为请求参数发出。
+//
+// 注意：Radix Select 不接受空字符串的 SelectItem，所以下拉框里用
+// `HD_STRATEGY_FOLLOW_SERVER` 这个哨兵值显示，写回 state 时再换回空串。
+export const HD_STRATEGY_FOLLOW_SERVER = "FollowServer"
+export const HD_STRATEGY_OPTIONS = ["Crop", "Dynamic", "Resize", "Original"] as const
 export const HD_STRATEGY_CROP_TRIGGER_SIZE = 640
 export const HD_STRATEGY_CROP_MARGIN = 128
 export const HD_STRATEGY_RESIZE_LIMIT = 2048

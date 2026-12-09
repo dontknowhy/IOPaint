@@ -7,6 +7,9 @@
 
 不加载任何权重：假模型的 forward 只记录拿到的张量尺寸，返回纯色。
 """
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 from fastapi import FastAPI
 
@@ -177,3 +180,127 @@ class TestCropMarginConfig:
         api._inpaint_blocking(req, image_bytes=_png_image(), mask_bytes=_png_mask())
 
         assert req.hd_strategy_crop_margin == 321
+
+
+# ---------------------------------------------------------------------------
+# config.json 的 hd_strategy 是默认值，请求里的显式值优先
+# ---------------------------------------------------------------------------
+class TestServerDefaultStrategy:
+    """WebUI 的「跟随服务端」发空串，由 `_inpaint_blocking` 落到 config.json。
+
+    显式值必须优先，否则 `iopaint run --config`（直接构造 InpaintRequest）
+    和手写请求都会被服务端配置盖掉。
+    """
+
+    def test_config_default_is_crop(self) -> None:
+        assert ApiConfig.model_fields["hd_strategy"].default is HDStrategy.CROP
+
+    def test_request_default_stays_crop(self) -> None:
+        """批处理不带 hd_strategy 时仍是 Crop，与加这个配置项之前一致。"""
+        assert InpaintRequest().hd_strategy == HDStrategy.CROP
+
+    def test_blank_request_falls_back_to_config(self, tmp_path: Path) -> None:
+        cfg = _minimal_config(tmp_path)
+        cfg.hd_strategy = HDStrategy.DYNAMIC
+        api = Api(FastAPI(), cfg)
+
+        req = InpaintRequest(hd_strategy="")
+        api._inpaint_blocking(req, image_bytes=_png_image(), mask_bytes=_png_mask())
+
+        assert req.hd_strategy == HDStrategy.DYNAMIC
+
+    def test_explicit_request_wins_over_config(self, tmp_path: Path) -> None:
+        cfg = _minimal_config(tmp_path)
+        cfg.hd_strategy = HDStrategy.DYNAMIC
+        api = Api(FastAPI(), cfg)
+
+        req = InpaintRequest(hd_strategy=HDStrategy.ORIGINAL)
+        api._inpaint_blocking(req, image_bytes=_png_image(), mask_bytes=_png_mask())
+
+        assert req.hd_strategy == HDStrategy.ORIGINAL
+
+    def test_server_config_exposes_default(self, tmp_path: Path) -> None:
+        cfg = _minimal_config(tmp_path)
+        cfg.hd_strategy = HDStrategy.DYNAMIC
+        api = Api(FastAPI(), cfg)
+
+        assert api.api_server_config().hdStrategy == "Dynamic"
+
+
+class TestFormBlankStrategy:
+    """multipart 表单不指定策略时跟随服务端 config.json。
+
+    表单的 `hd_strategy` 默认就是空串（`InpaintForm`），而 `_inpaint_blocking`
+    把空串解析成 `config.hd_strategy`；`InpaintRequest` 自己的默认值仍是 Crop，
+    所以批处理 `iopaint run --config` 那条路径不受服务端配置影响。
+
+    FastAPI 会把表单里的空字符串当成「未提供」抬成字段默认值
+    (`fastapi/dependencies/utils.py:_get_multidict_value` 的 `value == ""`)，
+    字段默认值也是空串时两边一致，不需要额外重建。
+    """
+
+    @staticmethod
+    def _to_request(data: dict) -> "InpaintRequest":
+        from iopaint.api import _inpaint_request_from_form
+        from iopaint.schema import InpaintForm
+
+        return _inpaint_request_from_form(InpaintForm(**data))
+
+    def test_blank_form_field_stays_blank(self) -> None:
+        assert self._to_request({"hd_strategy": ""}).hd_strategy == ""
+
+    def test_absent_form_field_also_stays_blank(self) -> None:
+        """不指定策略的客户端跟随服务端，而不是硬编码 Crop。"""
+        assert self._to_request({}).hd_strategy == ""
+
+    def test_explicit_form_field_passes_through(self) -> None:
+        req = self._to_request({"hd_strategy": "Dynamic"})
+
+        assert req.hd_strategy == HDStrategy.DYNAMIC
+
+    def test_http_blank_field_uses_server_default(self, tmp_path: Path) -> None:
+        """端到端：表单发空串 → 服务端 config.json 的 Dynamic 生效。"""
+        assert self._posted_strategy(tmp_path, {"hd_strategy": ""}) == (
+            HDStrategy.DYNAMIC
+        )
+
+    def test_http_absent_field_also_uses_server_default(
+        self, tmp_path: Path
+    ) -> None:
+        assert self._posted_strategy(tmp_path, {}) == HDStrategy.DYNAMIC
+
+    def test_http_explicit_field_overrides_config(self, tmp_path: Path) -> None:
+        """浏览器显式选了策略时 config.json 不该再盖它。"""
+        assert self._posted_strategy(tmp_path, {"hd_strategy": "Crop"}) == (
+            HDStrategy.CROP
+        )
+
+    @staticmethod
+    def _posted_strategy(tmp_path: Path, data: dict) -> str:
+        from fastapi.testclient import TestClient
+
+        cfg = _minimal_config(tmp_path)
+        cfg.hd_strategy = HDStrategy.DYNAMIC
+        api = Api(FastAPI(), cfg)
+        original = api._inpaint_blocking
+        seen: dict = {}
+
+        def spy(req: InpaintRequest, *args: Any, **kwargs: Any) -> Any:
+            result = original(req, *args, **kwargs)
+            seen["hd_strategy"] = req.hd_strategy
+            return result
+
+        # setattr 而不是直接赋值：mypy 的 method-assign 会把后者当成改类方法
+        setattr(api, "_inpaint_blocking", spy)
+        client = TestClient(api.app)
+        res = client.post(
+            "/api/v1/inpaint",
+            data=data,
+            files={
+                "image": ("a.png", _png_image(), "image/png"),
+                "mask": ("m.png", _png_mask(), "image/png"),
+            },
+        )
+
+        assert res.status_code == 200, res.text
+        return seen["hd_strategy"]

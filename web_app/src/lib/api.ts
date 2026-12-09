@@ -14,7 +14,6 @@ import {
 import { Settings } from "@/lib/states"
 import { buildDownloadName, convertToBase64 } from "@/lib/utils"
 import {
-  HD_STRATEGY,
   HD_STRATEGY_CROP_MARGIN,
   HD_STRATEGY_CROP_TRIGGER_SIZE,
   HD_STRATEGY_RESIZE_LIMIT,
@@ -180,7 +179,7 @@ export default async function inpaint(
     zits_wireframe: settings.zitsWireframe,
     cv2_flag: settings.cv2Flag,
     cv2_radius: settings.cv2Radius,
-    hd_strategy: HD_STRATEGY,
+    hd_strategy: settings.hdStrategy,
     hd_strategy_crop_trigger_size: HD_STRATEGY_CROP_TRIGGER_SIZE,
     hd_strategy_crop_margin: HD_STRATEGY_CROP_MARGIN,
     hd_strategy_resize_limit: HD_STRATEGY_RESIZE_LIMIT,

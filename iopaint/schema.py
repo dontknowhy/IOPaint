@@ -401,6 +401,10 @@ class ApiConfig(BaseModel):
     stateless_lossless: bool = False
     # 无状态线格式：png（默认，CPU 最省）或 webp（lossless method=4，体积更小但更慢）
     wire_format: Literal["png", "webp"] = "png"
+    # 服务端默认 HD 策略。浏览器设置面板里的「跟随服务端」会发空串，由
+    # `_inpaint_blocking` 落到这个值；显式指定（Crop/Dynamic/...）的请求优先。
+    # 批处理 `iopaint run --config` 读的是 InpaintRequest 自己的默认值，不受影响。
+    hd_strategy: HDStrategy = HDStrategy.CROP
     # hd_strategy=Crop 时掩膜外扩的边距；同时作用于 erase 与 diffusion 模型
     hd_strategy_crop_margin: int = 128
     # hd_strategy=Crop 时把相互重叠的裁块并成一次前向（默认关：会改变掩膜内像素，
@@ -686,6 +690,11 @@ class InpaintForm(InpaintParams):
     """
 
     mask_strokes: Optional[str] = Field(None, description="JSON: mask_strokes")
+    # 表单单字段默认空串 = 「跟随服务端 config.json」。表单与 `InpaintRequest` 分开
+    # 定默认值：批处理直接构造 `InpaintRequest`，那条路径的默认仍是 Crop，不受
+    # config.json 影响。FastAPI 把表单空串当「未提供」抬成默认值（
+    # `_get_multidict_value` 的 `value == ""`），这里默认值本身就是空串，两边一致。
+    hd_strategy: str = ""
     image: Optional[UploadFile] = None
     mask: Optional[UploadFile] = None
     # FileManager 打开的文件：首次编辑直接让服务端从 input/output 目录读，
@@ -773,6 +782,8 @@ class ServerConfigResponse(BaseModel):
     disableModelSwitch: bool
     isDesktop: bool
     samplers: List[str]
+    # 服务端默认 HD 策略，WebUI 的「跟随服务端」显示它
+    hdStrategy: str
     # 显存不足触发自动回退时的提示，WebUI 拿到后 toast 给用户
     deviceNotice: Optional[str] = None
 

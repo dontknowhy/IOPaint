@@ -199,6 +199,10 @@ export type Settings = {
 
   // AdjustMask
   adjustMaskKernelSize: number
+
+  // HD 策略：空串 = 跟随服务端配置（config.json 的 hd_strategy），
+  // 非空则覆盖。空串比布尔量简单：请求直接发这个值，后端把空串落到默认。
+  hdStrategy: string
 }
 
 type InteractiveSegState = {
@@ -402,6 +406,7 @@ const defaultValues: AppState = {
     disableModelSwitch: false,
     isDesktop: false,
     samplers: ["DPM++ 2M SDE Karras"],
+    hdStrategy: "Crop",
   },
   settings: {
     model: {
@@ -451,6 +456,7 @@ const defaultValues: AppState = {
     enablePowerPaintV2: false,
     powerpaintTask: PowerPaintTask.text_guided,
     adjustMaskKernelSize: 12,
+    hdStrategy: "",
   },
 }
 
