@@ -27,7 +27,8 @@ models keep their own path). For every box from `boxes_from_mask(mask)`:
    - Complexity is skipped when the geometry pad already reaches
      `skip_complexity_at_pad` or `enable_complexity=False`.
    - Otherwise a local patch (`box` grown by `2*ring_width`, longest side capped
-     at `thumb_size`) gets a ring = `dilate(mask) - mask`, and four metrics:
+     at `thumb_size`) gets a ring = `distanceTransform(mask==0) <= ring_width`
+     (the background pixels within `ring_width` of the mask), and four metrics:
      - `entropy`: per-`block_size` histogram entropy of ring pixels (mean, p75);
      - `coherence`: structure-tensor `(λ1-λ2)/(λ1+λ2)` averaged on the ring;
      - `grad_mag`: Sobel magnitude on the ring;
@@ -54,13 +55,32 @@ models keep their own path). For every box from `boxes_from_mask(mask)`:
    (10.0), the crop is re-run once with `pad*1.5` (still ≤ `max_pad`) and the
    score is re-measured. The ratio alone fires on flat backgrounds where the
    ring gradient is ~0; the absolute floor is what keeps that from wasting a
-   forward pass.
+   forward pass. Both the band and the ring live inside `bbox + ring_width`, so
+   the gradients, the `distanceTransform` and the mask are computed on that
+   sub-rectangle only. The full-window version spent 657ms on a centred 0.35MP
+   mask (97×97 ellipse dilate ×2 + full-frame Sobel); the sub-rect version is
+   13.6ms, and a stroke spanning the whole 17.8MP frame drops 702ms → 173ms.
+   `Sobel` reads the uint8 grey plane directly (bit-identical to an explicit
+   float32 cast, saves a 14.8MP copy) and the magnitude uses `cv2.magnitude`
+   (37.9 → 12.5ms; `hypot` vs `sqrt(gx²+gy²)` differs only by float rounding,
+   mean 7.5e-6, and the gate decision is unchanged across 40 random masks).
 4. `_paste_mask_region` copies back only the mask plus `paste_feather` (3px,
    Gaussian) — outside that region every pixel equals the input, so a dynamic
    run never re-encodes untouched image content. The feather fades **outward
    only** (`alpha = max(blur(mask), mask)`): a plain blurred alpha is ~0.5 on
    the mask boundary and blends half of the original watermark back in, which
-   reads as a translucent ghost.
+   reads as a translucent ghost. Two limits keep the cost proportional to the
+   mask, not the window: mask interior (alpha == 1 by construction) goes through
+   an integer `cv2.copyTo`, and the float blend runs only on `_PASTE_TILE` (128px)
+   tiles that contain feather-ring pixels. The alpha itself is still computed on
+   the whole window — blurring a sub-rectangle instead differs by 7e-9 in float32
+   (SIMD alignment), which flips a few outermost ring pixels by 1/255. On the
+   17.8MP long-stroke window the un-tiled version cost ~470ms and the tiled
+   blend ~90ms (5-run medians, pixel-identical). A float32 `result` (diffusion with
+   `sd_keep_unmasked_area`) takes a separate branch: `cv2.copyTo` silently
+   no-ops on dtype mismatch, and blending a pre-quantised copy shifts a few
+   hundred pixels by 1. Inside the mask alpha is exactly 1, so the float branch
+   is `result.astype(uint8)` there and tiles the ring like the uint8 path.
 
 Each contour logs one INFO line:
 

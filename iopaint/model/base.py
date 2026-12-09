@@ -19,11 +19,71 @@ from iopaint.schema import DynamicContextConfig, InpaintRequest, HDStrategy, SDS
 from .helper.dynamic_context import (
     ContextDecision,
     decide_context,
+    mask_area_ratio,
     seam_rerun_pad,
     seam_score,
 )
 from .helper.g_diffuser_bot import expand_image
 from .utils import get_scheduler
+
+# `_paste_mask_region` 的羽化环分块边长（像素）：环横跨全图时让 fancy-index
+# 混合只跑在含羽化像素的块上，128 与 64/256 实测差别 <3ms，取中位。
+_PASTE_TILE = 128
+
+
+def _feather_alpha(
+    binary: np.ndarray, feather: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """返回 (alpha, edge)：alpha 是整窗的 0..1 float32，edge 是 mask 外的羽化环。
+
+    必须对整个窗口的实际 mask 做 `GaussianBlur`：轴在子矩形上算过，但 SIMD
+    对齐不同会让结果差 7e-9，量化后极少数最外环像素差 1/255。只为省 8ms 不值得
+    违背“逐像素不变”，所以这里保留整窗语义。
+
+    mask 内部被 `np.maximum` 钉回 1.0，那里的混合恒等于直接拷贝 —— 调用方可以
+    走整数的 `cv2.copyTo` 跳过它，只对 `edge` 这一圈做浮点混合。
+    """
+    k = 2 * feather + 1
+    binary_f = binary.astype(np.float32)
+    alpha = cv2.GaussianBlur(binary_f, (k, k), 0)
+    # 羽化只向 mask 外淡出：mask 内必须保持 1，否则边界一圈会把原图
+    # （待删除的水印/文字）按 50% 混回来，看起来像半透明残影。
+    alpha = np.maximum(alpha, binary_f)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    region = cv2.dilate(binary, kernel) > 0
+    return alpha, region & (binary == 0)
+
+
+def _blend_tiles(
+    sub_target: np.ndarray,
+    sub_result: np.ndarray,
+    alpha: np.ndarray,
+    edge: np.ndarray,
+) -> None:
+    """只对 `edge` 上含羽化像素的 `_PASTE_TILE` 方块做 float32 混合（就地写回）。
+
+    长笔迹的羽化环横跨全图时，整环 fancy-index 要遍历几十万个像素；块跳过空白
+    区域后同一批像素的混合成本减半（17.8MP 窗口约 183 → 92ms），结果逐像素相同。
+    """
+    height, width = edge.shape
+    for ty in range(0, height, _PASTE_TILE):
+        ty_end = min(height, ty + _PASTE_TILE)
+        band = edge[ty:ty_end]
+        if not band.any():
+            continue
+        cols = np.flatnonzero(band.any(axis=0))
+        for tx in range(int(cols[0]), int(cols[-1]) + 1, _PASTE_TILE):
+            tx_end = min(width, tx + _PASTE_TILE)
+            tile_edge = band[:, tx:tx_end]
+            if not tile_edge.any():
+                continue
+            tile_alpha = alpha[ty:ty_end, tx:tx_end][tile_edge][:, np.newaxis]
+            tile_target = sub_target[ty:ty_end, tx:tx_end]
+            tile_result = sub_result[ty:ty_end, tx:tx_end]
+            tile_target[tile_edge] = (
+                tile_result[tile_edge].astype(np.float32) * tile_alpha
+                + tile_target[tile_edge].astype(np.float32) * (1.0 - tile_alpha)
+            ).astype(np.uint8)
 
 
 class InpaintModel:
@@ -128,7 +188,7 @@ class InpaintModel:
                     )
 
                 # image[:, :, ::-1] 是负步长视图，直接赋值会写穿调用方的 image
-                inpaint_result = image[:, :, ::-1].copy()
+                inpaint_result = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
                 for crop_image, crop_box in crop_result:
                     x1, y1, x2, y2 = crop_box
                     inpaint_result[y1:y2, x1:x2, :] = crop_image
@@ -156,9 +216,11 @@ class InpaintModel:
                     (origin_size[1], origin_size[0]),
                     interpolation=cv2.INTER_CUBIC,
                 )
+                # 显式转成连续 BGR：`image[:, :, ::-1]` 是负步长视图，copyto 内部要
+                # 先 materialize（12MP 80–120ms），cvtColor 只要 11ms
                 np.copyto(
                     inpaint_result,
-                    image[:, :, ::-1],
+                    cv2.cvtColor(image, cv2.COLOR_RGB2BGR),
                     where=(mask < 127)[..., np.newaxis],
                 )
 
@@ -177,9 +239,11 @@ class InpaintModel:
         mask 及羽化边（区域外逐像素等于原图），可选接缝兜底重跑一次。
         """
         cfg = config.dynamic_context
-        inpaint_result = image[:, :, ::-1].copy()
+        inpaint_result = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        # 面积比对整个 mask 是同一个值，循环外算一次：12MP 图上每轮廓省 3~4ms
+        area_ratio = mask_area_ratio(mask)
         for box in boxes_from_mask(mask):
-            decision = decide_context(image, mask, box, cfg)
+            decision = decide_context(image, mask, box, cfg, area_ratio=area_ratio)
             result, rect, seam_info = self._forward_dynamic_crop(
                 image, mask, decision, cfg, config
             )
@@ -251,7 +315,14 @@ class InpaintModel:
         cfg: DynamicContextConfig,
         config: InpaintRequest,
     ) -> np.ndarray:
-        """窗口超过 max_input_side 时缩到上限推理，再把结果放大回窗口尺寸。"""
+        """窗口超过 max_input_side 时缩到上限推理，再把结果放大回窗口尺寸。
+
+        TODO(跟手性): 缩下去推理之后，`seam_score` 与 `_paste_mask_region` 仍跑在
+        未缩放的窗口上（`_forward_dynamic_crop` 用原 `crop_mask` 算 score，回贴也在
+        原分辨率）。19.5MP 长笔迹窗口下这两项是非模型开销的大头（seam 172ms +
+        paste 93ms）。把它们搬到缩放坐标系能再砍 100ms+ 量级，但会改变 mask 边缘的
+        像素级结果，所以没做。触发条件：真的出现 >max_input_side 的 mask 再评估。
+        """
         if max(crop_image.shape[:2]) <= cfg.max_input_side:
             return self._forward_region(crop_image, crop_mask, config)
         origin_size = crop_image.shape[:2]
@@ -275,32 +346,63 @@ class InpaintModel:
         """只把 mask（含 feather 羽化边）贴回去，窗口其余像素保持原图。
 
         result 是裁块坐标下的 BGR；羽化只改 mask 外 paste_feather 像素内的一圈，
-        再远一点逐像素沿用原图。
+        再远一点逐像素沿用原图。两处限域，都与改前逐像素相同：
+
+        1. mask 内部（羽化权重恒为 1）走整数 `cv2.copyTo`，不进 float 混合；
+        2. 羽化环按 `_PASTE_TILE` 分块，只对含羽化像素的块做 fancy-index 混合。
+
+        alpha 仍在整窗算（子矩形上的 `GaussianBlur` 会因 SIMD 对齐差 7e-9，量化后
+        几个最外环像素差 1/255）；只限域混合。17.8MP 长笔迹窗口约 470 → 90ms（5 次中位数，逐像素相同）。
         """
         l, t, r, b = rect
         target = inpaint_result[t:b, l:r]
-        source = inpaint_result[t:b, l:r].copy()
         crop_mask = mask[t:b, l:r]
-        binary = (crop_mask >= 127).astype(np.float32)
+        binary = (crop_mask >= 127).astype(np.uint8)
+        if not binary.any():
+            return
+
+        if result.dtype != np.uint8:
+            # diffusion 的 `_pad_forward` 在 `sd_keep_unmasked_area` 下返回 float32。
+            # 这条路径不能先压成 uint8 再混合（会多一次舍入），也不适用整数的
+            # `cv2.copyTo`（dtype 不一致时是**静默 no-op**，不报错也不拷贝）。
+            InpaintModel._paste_float_region(target, result, binary, cfg)
+            return
 
         feather = int(cfg.paste_feather)
-        if feather > 0:
-            k = 2 * feather + 1
-            alpha = cv2.GaussianBlur(binary, (k, k), 0)
-            # 羽化只向 mask 外淡出：mask 内必须保持 1，否则边界一圈会把原图
-            # （待删除的水印/文字）按 50% 混回来，看起来像半透明残影。
-            alpha = np.maximum(alpha, binary)
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-            region = cv2.dilate(binary.astype(np.uint8), kernel) > 0
-        else:
-            alpha = binary
-            region = binary > 0
+        if feather <= 0:
+            cv2.copyTo(result, binary, target)
+            return
 
-        blended = (
-            result.astype(np.float32) * alpha[:, :, np.newaxis]
-            + source.astype(np.float32) * (1.0 - alpha[:, :, np.newaxis])
-        )
-        target[region] = blended[region].astype(np.uint8)
+        alpha, edge = _feather_alpha(binary, feather)
+        cv2.copyTo(result, binary, target)
+        if not edge.any():
+            return
+        _blend_tiles(target, result, alpha, edge)
+
+    @staticmethod
+    def _paste_float_region(
+        target: np.ndarray,
+        result: np.ndarray,
+        binary: np.ndarray,
+        cfg: DynamicContextConfig,
+    ) -> None:
+        """float32 推理结果的回贴（diffusion + `sd_keep_unmasked_area`）。
+
+        不用 `cv2.copyTo`：它对 dtype 不一致是静默 no-op。但也不需要真做浮点混合：
+        mask 内部 alpha 恒为 1，`result*1 + target*0` 等价于 `result`，量化后就是
+        `result.astype(uint8)`（两边都是截断）。所以这里把内部直接量化、羽化环走
+        `_blend_tiles`，与“整区混合再一次量化”逐像素相同，但少了内部那几十万像素
+        的两份 float32 临时量。
+        """
+        feather = int(cfg.paste_feather)
+        interior = binary > 0
+        if interior.any():
+            target[interior] = result[interior].astype(np.uint8)
+        if feather <= 0:
+            return
+        alpha, edge = _feather_alpha(binary, feather)
+        if edge.any():
+            _blend_tiles(target, result, alpha, edge)
 
     def _fixed_size_call(
         self, image: np.ndarray, mask: np.ndarray, config: InpaintRequest
@@ -335,13 +437,13 @@ class InpaintModel:
             )
             np.copyto(
                 inpaint_result,
-                crop_image[:, :, ::-1],
+                cv2.cvtColor(crop_image, cv2.COLOR_RGB2BGR),
                 where=(crop_mask < 127)[..., np.newaxis],
             )
 
             crop_result.append((inpaint_result, crop_box))
 
-        inpaint_result = image[:, :, ::-1].copy()
+        inpaint_result = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
         for crop_image, crop_box in crop_result:
             x1, y1, x2, y2 = crop_box
             inpaint_result[y1:y2, x1:x2, :] = crop_image
@@ -480,7 +582,7 @@ class DiffusionInpaintModel(InpaintModel):
             crop_img, crop_mask, (l, t, r, b) = self._apply_cropper(image, mask, config)
             crop_image = self._scaled_pad_forward(crop_img, crop_mask, config)
             # 同 __call__：负步长视图，赋值会写穿 image
-            inpaint_result = image[:, :, ::-1].copy()
+            inpaint_result = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
             inpaint_result[t:b, l:r, :] = crop_image
         elif config.use_extender:
             inpaint_result = self._do_outpainting(image, config)

@@ -124,10 +124,14 @@ MAX_UPLOAD_BYTES = 48 * 1024 * 1024
 PREVIEW_MAX_PIXELS = 16 * 1024 * 1024
 PREVIEW_QUALITY = 92
 
-# 不透明 PNG 在这个区间内也返回全分辨率 JPEG 显示预览：canonical 像素仍在
-# RevisionCache，/export 与后续编辑不受影响；小图继续走 PNG，避免为了几 MB
-# 的图引入不必要的一次有损显示。
-PREVIEW_FULL_JPEG_MIN_PIXELS = 4 * 1024 * 1024
+# 不透明图在这个面积以上也返回全分辨率 JPEG 显示预览：canonical 像素仍在
+# RevisionCache，/export 与后续编辑不受影响。下限取 0.5Mi 是因为源格式重编码
+# 成本随面积线性上涨而 JPEG 几乎不变（同一张照片：0.5MP 18.4ms/1.07MB vs
+# 2.2ms/182KB，1MP 35.4/1.95MB vs 4.0/292KB，4MP 134.6/6.26MB vs 16.1/0.77MB）：
+# 4Mi 的旧下限把整个 0.5–4MP 手机照片区间留在最贵的一档里。低于 0.5Mi 的图
+# PNG 只要 ≤18ms，继续保留 PNG —— 那是一份逐像素无损的响应字节，revision
+# 被逐出/重启后客户端还能原样重传，不必报错。
+PREVIEW_FULL_JPEG_MIN_PIXELS = 512 * 1024
 
 # 插件模型在 ApiConfig / ServerConfigResponse 里是 enum 字段：先按同一枚举
 # 校验再写回 config，否则非法值会让后续 /server-config 一直 500。
@@ -140,6 +144,16 @@ PLUGIN_MODEL_ENUMS: Dict[str, Type[Choices]] = {
 }
 
 
+def _is_opaque(alpha_channel: Optional[np.ndarray]) -> bool:
+    """alpha 是否存在且全 255（缺省即不透明）。
+
+    判「全 255」用 `min()`：12MP 上 0.7ms，`(alpha == 255).all()` 要 4.5ms
+    （前者只满一次，后者要先铺一张 12MB 的布尔数组）。上传解出的 alpha
+    是隔行视图（strides=(16000,4)），min 仍比 all 快一个量级。
+    """
+    return alpha_channel is None or int(alpha_channel.min()) == 255
+
+
 def _display_preview_jpeg(
     rgb: np.ndarray,
     alpha_channel: Optional[np.ndarray],
@@ -148,8 +162,9 @@ def _display_preview_jpeg(
 ) -> Optional[bytes]:
     """返回显示用 JPEG；`force` 时小图也编码，否则只处理超过上限的图。
 
-    正常路径只处理 >PREVIEW_MAX_PIXELS 的图并缩放；`force=True` 用于
-    4–16Mi 的不透明 PNG，返回全分辨率 JPEG。只在 revision 可用时调用：
+    正常路径只处理 >PREVIEW_MAX_PIXELS 的图并缩放；`force=True` 由调用方
+    对「不透明且面积在 PREVIEW_FULL_JPEG_MIN_PIXELS 之上」的图给出，返回
+    全分辨率 JPEG。只在 revision 可用时调用：
     canonical 像素仍在服务端，/export 与后续编辑都不依赖这份有损字节；
     revision 不可用时继续回全分辨率源格式。
 
@@ -173,7 +188,7 @@ def _display_preview_jpeg(
         alpha = alpha_channel
         if alpha.shape[:2] != (height, width):
             alpha = cv2.resize(alpha, dsize=(width, height))
-        if (alpha == 255).all():
+        if _is_opaque(alpha):
             # 全不透明：合成结果按定义就等于原图（a=1 时 rgb*1+255*0，再 clip
             # 与 astype 都是恒等），省掉 12MP 上 200ms 的 float32 全图运算。
             arr = rgb
@@ -448,6 +463,7 @@ def api_middleware(app: FastAPI):
             "X-Image-Width",
             "X-Image-Height",
             "X-Image-Preview",
+            "X-Image-Patch",
             "X-Total-Count",
         ],
     }
@@ -719,6 +735,7 @@ class Api:
             image_width,
             image_height,
             is_preview,
+            patch_box,
         ) = await loop.run_in_executor(
             None,
             self._inpaint_blocking,
@@ -744,6 +761,10 @@ class Api:
             # 像素只存在于 revision；客户端据此拒绝把这份字节当源图重传
             #（否则会永久降分辨率）。
             headers["X-Image-Preview"] = "1"
+        if patch_box is not None:
+            # 响应体只是画布上一块矩形（x,y,w,h，canonical 像素坐标）：客户端
+            # 把它叠到上一帧上即可，逻辑尺寸仍以 X-Image-Width/Height 为准。
+            headers["X-Image-Patch"] = ",".join(str(v) for v in patch_box)
         return Response(
             content=res_img_bytes,
             media_type=f"image/{ext}",
@@ -833,6 +854,7 @@ class Api:
 
         raw_bytes = image_bytes
         source_hash: Optional[str] = None
+        requested_revision = req.revision
         lease = None
         if req.revision:
             lease = self.revision_cache.begin_by_revision(req.revision)
@@ -968,6 +990,7 @@ class Api:
                 result_rgb = cv2.cvtColor(rgb_np_img, cv2.COLOR_BGR2RGB)
 
             revision = None
+            delta_box = None
             if alpha_channel is not None and result_rgb.shape[:2] != image.shape[:2]:
                 if req.use_extender:
                     # extender 把旧图贴在 (padding_l, padding_t)（见
@@ -996,6 +1019,10 @@ class Api:
                     alpha=alpha_channel,
                     region=self._region_hint(mask, req, image.shape),
                 )
+                # commit 真正改写的矩形（本轮相对输入 canonical 的增量）；
+                # outpainting 换画布时为 None。不额外算任何东西：这个 bbox 本来
+                # 就是 `_commit_with_box` 里 `_bbox_of_diff` 的产物。
+                delta_box = lease.delta_box
                 # commit 后条目里的 alpha 才是 canonical，刷新本地副本
                 alpha_channel = lease.alpha
                 lease.release()
@@ -1005,21 +1032,58 @@ class Api:
                 lease.release()
 
         image_height, image_width = result_rgb.shape[:2]
-        # 大图只在 canonical revision 可用时才回显示预览：此时 /export 和后续
-        # 编辑都从服务端 canonical 像素出发，响应字节只负责「看得见」。
-        # 4–16Mi 的不透明 PNG 也走全分辨率 JPEG：PNG 编码/传输在这个尺寸上
-        # 已经明显大于 JPEG，且 canonical 像素仍可用于无损导出。
+        # 显示预览只在 canonical revision 可用时启用：此时 /export 和后续编辑都从
+        # 服务端像素出发，响应字节只负责「看得见」。
+        #
+        # 超过 PREVIEW_MAX_PIXELS 的图无论源格式/透明度都缩成 JPEG（编辑器本来
+        # 只画到这个尺寸）；`force` 另把「不透明且面积 ≥ PREVIEW_FULL_JPEG_MIN_PIXELS」
+        # 的图中图升成全分辨率 JPEG，因为源格式的重编码成本随面积线性上涨而 JPEG
+        # 几乎不变（12MP 实测每轮 JPEG 源 4.48MB→1.73MB、不透明 RGBA 源
+        # 16.76MB→1.61MB）。这里不再限定 `ext == "png"`：源是 PNG 还是 JPEG/BMP/
+        # TIFF 只影响丢掉 revision 时的回退格式，不该决定这一轮付多少编码成本。
+        #
+        # 真正透明的源不做 `force`：JPEG 没有 alpha，透明区域垫成白底后在深色
+        # 主题下就是个白块。它们只在超过上限时返回缩小的合成 JPEG，与旧行为一致。
         preview = None
+        patch_box: Optional[Tuple[int, int, int, int]] = None
         if revision and not self.config.stateless_lossless:
             area = image_width * image_height
+            opaque = _is_opaque(alpha_channel)
             force_full_jpeg = (
-                ext.lower() == "png"
-                and alpha_channel is None
-                and PREVIEW_FULL_JPEG_MIN_PIXELS <= area <= PREVIEW_MAX_PIXELS
+                PREVIEW_FULL_JPEG_MIN_PIXELS <= area <= PREVIEW_MAX_PIXELS
+                and opaque
             )
-            preview = _display_preview_jpeg(
-                result_rgb, alpha_channel, force=force_full_jpeg, infos=infos
-            )
+            # delta 预览：只编本轮真正改写的矩形，客户端把它叠到上一帧上。
+            # 条件全部是必要的：
+            # - `requested_revision` 非空：客户端手里确实有上一帧可以叠；首次
+            #   导入（无 revision）时它只有原图位图，回整帧才不需要新协议分支；
+            # - `force_full_jpeg` 已含「不透明 + 显示位图与逻辑像素 1:1」，
+            #   叠一层就不需要 alpha 合成，也不需要坐标缩放；
+            # - `delta_box` 非 None 等于「画布没变且确有像素变化」，outpainting
+            #   换画布时 bbox 相对旧帧没有意义。
+            # 编码仍是 q92 JPEG（与全帧同一编码器与参数），因此叠加后的误差
+            # 与全帧重编码同阶：每个区域只会被 JPEG 编一次。
+            if force_full_jpeg and delta_box is not None and requested_revision:
+                x1, y1, x2, y2 = delta_box
+                patch_box = (x1, y1, x2 - x1, y2 - y1)
+                # 补丁只透传 ICC：色域必须与上一帧一致，否则叠上去会出现色差。
+                # EXIF/DPI/注释对一块矩形没有意义，而一张带缩略图的 EXIF 就有
+                # 几十 KB —— 对 4KB 的补丁来说是十倍的浪费。
+                preview = _display_preview_jpeg(
+                    result_rgb[y1:y2, x1:x2],
+                    None,
+                    force=True,
+                    infos={"icc_profile": infos["icc_profile"]}
+                    if infos.get("icc_profile")
+                    else None,
+                )
+            else:
+                preview = _display_preview_jpeg(
+                    result_rgb,
+                    alpha_channel,
+                    force=force_full_jpeg,
+                    infos=infos,
+                )
 
         if preview is not None:
             wire_ext = "jpeg"
@@ -1037,9 +1101,20 @@ class Api:
                 quality=self.config.quality,
                 infos=infos,
             )
-        if revision:
+        # 有损响应一律标预览：JPEG 源在小图上走 `else` 分支按 quality 重编码，
+        # 字节同样不是 canonical 像素。不标的话前端会在 410 回退时把它当源图
+        # 重传（web_app/src/lib/states.ts:757-772），每轮静默掉一次质。
+        #
+        # 仅在 revision 存在时标：没有 revision（缓存关闭）时这份字节就是客户端
+        # 手里的唯一副本，前端拿它重传是正确行为，标成预览会反而让导出报错。
+        is_preview = revision is not None and (
+            preview is not None or wire_ext.lower() in ("jpg", "jpeg")
+        )
+        if revision and patch_box is None:
             # 把响应字节的 sha256 也登记为该 revision 的别名，老客户端
             # 下一轮原样上传上一轮响应时也能命中（无需前端改动）。
+            # delta 补丁绝不登记：那几 KB 只是画布的一小块，被当成整图上传
+            # 会把这个 revision 的 canonical 直接毁掉。
             self.revision_cache.alias(sha256_bytes(res_img_bytes), revision)
         return (
             res_img_bytes,
@@ -1048,7 +1123,8 @@ class Api:
             internal_format,
             image_width,
             image_height,
-            preview is not None,
+            is_preview,
+            patch_box,
         )
 
     async def api_export(

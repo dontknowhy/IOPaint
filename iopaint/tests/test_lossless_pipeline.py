@@ -555,3 +555,173 @@ def test_extender_does_not_stretch_alpha(
         assert exported.status_code == 200
         exported_alpha = np.array(Image.open(io.BytesIO(exported.content)))[:, :, 3]
         assert np.array_equal(exported_alpha, out_alpha)
+
+
+# ---------------------------------------------------------------------------
+# delta 预览：响应体只含本轮改写的矩形（X-Image-Patch）
+# ---------------------------------------------------------------------------
+
+
+def _large_source(size: int = 800) -> bytes:
+    """不透明且面积≥PREVIEW_FULL_JPEG_MIN_PIXELS 的源：走全分辨率 JPEG 预览。
+
+    尺寸取 800²（0.64Mi）刚好越过 0.5Mi 下限，且远小于 PREVIEW_MAX_PIXELS，
+    于是每轮都是「全分辨率显示预览」而不是缩放或 PNG。
+    """
+    yy, xx = np.mgrid[0:size, 0:size]
+    arr = np.stack(
+        [
+            128 + 90 * np.sin(xx / 7.0),
+            120 + 80 * np.cos(yy / 9.0),
+            110 + 70 * np.sin((xx + yy) / 11.0),
+        ],
+        axis=-1,
+    )
+    return _encode_jpeg(np.clip(arr, 0, 255).astype(np.uint8))
+
+
+def _decode_patch(data: bytes) -> np.ndarray:
+    return _decode(data)
+
+
+def test_delta_preview_returns_only_changed_rect(tmp_path: Path) -> None:
+    source = _large_source()
+    _, client = _client(tmp_path)
+    box = (300, 300, 500, 500)
+
+    first = _inpaint(client, image=source, mask=_mask_png((800, 800, 3), box))
+    assert first.status_code == 200
+    rev = first.headers["X-Revision"]
+    # 首次导入没有上一帧可叠，必须回整帧
+    assert "X-Image-Patch" not in first.headers
+    full = _decode(first.content)
+    assert full.shape[:2] == (800, 800)
+
+    second = _inpaint(
+        client, revision=rev, mask=_mask_png((800, 800, 3), (100, 100, 160, 160))
+    )
+    assert second.status_code == 200
+    patch_header = second.headers["X-Image-Patch"]
+    x, y, w, h = (int(part) for part in patch_header.split(","))
+    # 响应体只是那块矩形：面积远小于整帧
+    piece = _decode_patch(second.content)
+    assert piece.shape[:2] == (h, w)
+    assert w * h < 800 * 800
+
+    # 叠上去就是新的一帧：补丁区域之外必须逐像素等于上一帧的显示字节
+    composed = full.copy()
+    composed[y : y + h, x : x + w] = piece
+    diff = np.abs(composed.astype(int) - full.astype(int))
+    outside = np.ones((800, 800), dtype=bool)
+    outside[y : y + h, x : x + w] = False
+    assert diff[outside].max() == 0
+    # 补丁自身必须有内容（cv2 的半径 3 重建在平滑渐变上也会产生可见变化）
+    assert diff[y : y + h, x : x + w].max() > 0
+
+
+def test_delta_preview_box_covers_canonical_changes(tmp_path: Path) -> None:
+    """header 的矩形必须覆盖 canonical 的**全部**变化像素。
+
+    叠帧的语义是「矩形外沿用上一帧」：矩形只要能盖住所有真的变了的像素，结果就
+    与全帧同阶。这里用 /export 的无损 PNG 作为唯一真值，不依赖任何 JPEG 重编码。
+    """
+    source = _large_source()
+    _, client = _client(tmp_path)
+    first_box = (10, 10, 60, 60)
+    second_box = (250, 260, 420, 430)
+
+    first = _inpaint(client, image=source, mask=_mask_png((800, 800, 3), first_box))
+    rev1 = first.headers["X-Revision"]
+    canon1 = np.array(
+        Image.open(
+            io.BytesIO(_export(client, revision=rev1, format="png").content)
+        ).convert("RGB")
+    )
+
+    second = _inpaint(
+        client, revision=rev1, mask=_mask_png((800, 800, 3), second_box)
+    )
+    rev2 = second.headers["X-Revision"]
+    canon2 = np.array(
+        Image.open(
+            io.BytesIO(_export(client, revision=rev2, format="png").content)
+        ).convert("RGB")
+    )
+
+    changed = (canon1 != canon2).any(axis=2)
+    assert changed.any()
+    rows = np.flatnonzero(changed.any(axis=1))
+    cols = np.flatnonzero(changed.any(axis=0))
+
+    x, y, w, h = (int(part) for part in second.headers["X-Image-Patch"].split(","))
+    assert x <= int(cols[0]) and y <= int(rows[0])
+    assert x + w >= int(cols[-1]) + 1 and y + h >= int(rows[-1]) + 1
+
+    # 补丁叠上去以后，盒外仍然逐像素等于上一帧的显示字节。
+    piece = _decode(second.content)
+    composed = _decode(first.content)
+    composed[y : y + h, x : x + w] = piece
+    before = _decode(first.content)
+    outside = np.ones((800, 800), dtype=bool)
+    outside[y : y + h, x : x + w] = False
+    assert np.array_equal(composed[outside], before[outside])
+
+
+def test_delta_patch_bytes_are_not_registered_as_a_source(tmp_path: Path) -> None:
+    """补丁字节绝不能当 revision 别名：那几 KB 只是一块矩形，不是一张图。
+
+    别名机制是给「把上一轮响应原样传回」的老客户端用的。一块矩形若也登记进去，
+    那种客户端传回补丁时就会命中这个 revision，然后拿一个画面尺度的掩膜去对一个
+    整图 canonical —— 无论报错还是写进去都是错的行为。这里钉住：不命中。
+    """
+    source = _large_source()
+    api, client = _client(tmp_path)
+    first = _inpaint(client, image=source, mask=_mask_png((800, 800, 3), (10, 10, 60, 60)))
+    rev = first.headers["X-Revision"]
+    second = _inpaint(
+        client, revision=rev, mask=_mask_png((800, 800, 3), (250, 260, 420, 430))
+    )
+    assert "X-Image-Patch" in second.headers
+    assert len(second.content) * 4 < len(first.content)
+
+    hits_before = api.revision_cache.stats["hits_hash"]
+    # 模拟老客户端：把上一轮响应的几 KB 补丁当图片传回来
+    _inpaint(
+        client, image=second.content, mask=_mask_png((800, 800, 3), (10, 10, 60, 60))
+    )
+    assert api.revision_cache.stats["hits_hash"] == hits_before
+
+
+def test_delta_preview_skipped_without_a_base_frame(tmp_path: Path) -> None:
+    """首次导入、空掩膜、透明源、无状态无损线格式都不回 patch。
+
+    前两者没有可叠的上一帧（客户端手里只有 PNG 原图 / 内容没变），后两者走的
+    本来就不是 q92 全分辨率 JPEG 预览分支。
+    """
+    source = _large_source()
+
+    # 首次导入：没有 revision，客户端只有原图位图
+    _, fresh = _client(tmp_path / "fresh")
+    first = _inpaint(fresh, image=source, mask=_mask_png((800, 800, 3), (10, 10, 60, 60)))
+    assert first.status_code == 200
+    assert "X-Image-Patch" not in first.headers
+
+    # 空掩膜：无变化，delta_box 为 None
+    _, client = _client(tmp_path / "empty")
+    a = _inpaint(client, image=source, mask=_mask_png((800, 800, 3), (10, 10, 60, 60)))
+    rev = a.headers["X-Revision"]
+    empty = np.zeros((800, 800), dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(empty).save(buf, format="PNG")
+    b = _inpaint(client, revision=rev, mask=buf.getvalue())
+    assert b.status_code == 200
+    assert b.headers["X-Revision"] == rev
+    assert "X-Image-Patch" not in b.headers
+
+    # 无状态无损：这条线上响应本来就是逐像素无损的白名单格式
+    _, lossless = _client(tmp_path / "lossless", stateless_lossless=True)
+    c = _inpaint(lossless, image=source, mask=_mask_png((800, 800, 3), (10, 10, 60, 60)))
+    rev_c = c.headers["X-Revision"]
+    d = _inpaint(lossless, revision=rev_c, mask=_mask_png((800, 800, 3), (250, 260, 420, 430)))
+    assert d.status_code == 200
+    assert "X-Image-Patch" not in d.headers

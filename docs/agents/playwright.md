@@ -36,3 +36,21 @@ there. See "The backend serves the built frontend" in AGENTS.md for how the dist
   original is actually painted — only then may a test draw.
 - Requests are inspected as they go out: `/inpaint` is multipart, and `_inpaint_payload()` parses the captured body
   into fields (`mask_strokes` is a JSON string field, `image`/`mask` are raw file parts).
+
+## Delta preview assertions
+
+`TestDeltaPreview` is the only case that checks the patch compositing inside a real canvas. Three things it needs:
+
+- `_upload_pattern_image()` uploads an 800² checkerboard. Size matters twice: it clears
+  `PREVIEW_FULL_JPEG_MIN_PIXELS` (0.5Mi) so every round takes the full-resolution preview branch, and `cv2` on a flat
+  colour may leave the pixels unchanged (no `X-Image-Patch` at all) — the checkerboard guarantees a diff.
+- `_draw_stroke(dy=...)` offsets the stroke. Drawing the same stroke twice inpaints to nearly the same pixels, so the
+  canonical image does not change and the server correctly returns no patch.
+- The assertion is a pixel diff of canvas 0 against a snapshot taken before the round:
+  `window.__baseline`/`__baseW`/`__baseH` hold the previous frame, `_INSIDE_CHANGED_JS` waits until the patch has
+  landed (it must return a boolean — `wait_for_function` is satisfied by any non-falsy value, including an object),
+  and the full-canvas pass requires `inside > 0 && outside === 0`. That pair is what catches a patch drawn at the
+  wrong offset or scaled by a different factor; a 200 + byte-length assertion does not (verified by swapping the two
+  `drawImage` coordinates: the case fails).
+- The module also asserts `image` is absent from the request body on the round after compositing, so a patch (or a
+  composited frame) can never be re-uploaded as the source image.

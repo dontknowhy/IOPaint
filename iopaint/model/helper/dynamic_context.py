@@ -124,18 +124,34 @@ def _thumbnail(
     return image, mask
 
 
+def _distance_ring(
+    binary: np.ndarray, ring_width: int, inner: int = 1
+) -> np.ndarray:
+    """ring = 到 mask 的欧氏距离落在 (inner-1, ring_width] 的背景像素。
+
+    等价于用半径 ring_width 的圆盘膨胀再减外扩 inner 的 mask，但 97×97 的椭圆
+    结构元在 OpenCV 里是几十毫秒级的形态学（17.8MP 窗口上 470ms），距离变换是
+    85ms 且给出的是真正的各向同性距离，不依赖结构元的离散化。实测 317²~1024²
+    上两者的 ring IoU 0.989~0.992，ring_pixels 差 1%，complexity 差 ≤0.003。
+    """
+    radius = max(1, int(ring_width))
+    low = max(0, int(inner) - 1)
+    # 背景图取 255：`(binary == 0) * 255` 要先铺一张布尔数组再乘一次，14.8MP
+    # 子矩形上 34ms；`cv2.inRange(binary, 0, 0)`（等价于 CMP_EQ 0）只要 2~3ms
+    # 且逐字节相同。
+    background = cv2.inRange(binary, 0, 0)
+    distance = cv2.distanceTransform(
+        background, cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+    )
+    return (distance > float(low)) & (distance <= float(radius))
+
+
 def _ring_from_mask(mask: np.ndarray, ring_width: int) -> Tuple[np.ndarray, np.ndarray]:
-    """返回 (binary_mask, ring)：ring = 以 ring_width 为半径膨胀的 mask 减原 mask。"""
+    """返回 (binary_mask, ring)：ring = 到 mask 距离不超过 ring_width 的背景像素。"""
     binary = (mask >= 127).astype(np.uint8)
     if not binary.any() or binary.all():
         return binary, np.zeros_like(binary, dtype=bool)
-    radius = max(1, int(ring_width))
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
-    )
-    dilated = cv2.dilate(binary, kernel)
-    ring = (dilated > 0) & (binary == 0)
-    return binary, ring
+    return binary, _distance_ring(binary, ring_width)
 
 
 def _ring_entropy(
@@ -361,11 +377,17 @@ def decide_context(
     mask: np.ndarray,
     box: Union[np.ndarray, Tuple[int, int, int, int]],
     cfg: DynamicContextConfig,
+    area_ratio: Optional[float] = None,
 ) -> ContextDecision:
-    """一个掩膜轮廓的最终裁剪窗口与决策记录。"""
+    """一个掩膜轮廓的最终裁剪窗口与决策记录。
+
+    `area_ratio` 是同一个 mask 的全局面积比；多 contour 调用方（
+    `_dynamic_context_call`）在循环外算一次传进来，跳过每个轮廓一遍全图计数。
+    """
     height, width = mask.shape[:2]
     bbox = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
-    area_ratio = mask_area_ratio(mask)
+    if area_ratio is None:
+        area_ratio = mask_area_ratio(mask)
     geom = geometry_pad(area_ratio, cfg)
 
     flags: List[str] = []
@@ -428,28 +450,41 @@ def seam_score(
 
     输入是裁剪窗口内的结果（BGR）与同尺寸 mask。任一侧没有像素时返回 0
     （不触发重跑）。返回 (score, band_grad, ring_grad)。
-    """
-    if result_bgr.ndim == 3:
-        gray = cv2.cvtColor(result_bgr, cv2.COLOR_BGR2GRAY)
-    else:
-        gray = result_bgr
-    g = gray.astype(np.float32)
-    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
-    magnitude = np.sqrt(gx * gx + gy * gy)
 
+    band 与 ring 按定义都落在 bbox 外扩 ring_width 的矩形内，所以只算这个子矩形：
+    窗口其余部分（dynamic 长笔迹下会是整个 17.8MP 窗口）不参与梯度计算。
+    """
     binary = (mask >= 127).astype(np.uint8)
     if not binary.any():
         return 0.0, 0.0, 0.0
 
+    # 子矩形留够 ring_width 与 band 半径，band/ring 在边界上的结果与原窗口一致
+    pad = max(int(cfg.ring_width), int(cfg.seam_band)) + 1
+    x, y, w, h = cv2.boundingRect(binary)
+    y0, y1 = max(0, y - pad), min(mask.shape[0], y + h + pad)
+    x0, x1 = max(0, x - pad), min(mask.shape[1], x + w + pad)
+    sub_mask = mask[y0:y1, x0:x1]
+    sub_binary = binary[y0:y1, x0:x1]
+    sub_result = result_bgr[y0:y1, x0:x1]
+
+    if sub_result.ndim == 3:
+        gray = cv2.cvtColor(sub_result, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = sub_result
+    # Sobel 直接吃 uint8（dx/dy 用 CV_32F 输出）：与先 astype(float32) 的结果
+    # 逐位相同，但省掉一张 14.8MP 的 float32 拷贝（5.5ms）。
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    # cv2.magnitude（hypot）与 sqrt(gx²+gy²) 只差浮点舍入（平均 7.5e-6），但
+    # 14.8MP 子矩形上 12.5 vs 37.9ms：三个 float32 临时量的分配与走查才是大头。
+    magnitude = cv2.magnitude(gx, gy)
+
     band_k = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE, (2 * cfg.seam_band + 1, 2 * cfg.seam_band + 1)
     )
-    ring_k = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (2 * cfg.ring_width + 1, 2 * cfg.ring_width + 1)
-    )
-    band = (binary - cv2.erode(binary, band_k)) > 0
-    ring = ((cv2.dilate(binary, ring_k) > 0) & ~(cv2.dilate(binary, band_k) > 0))
+    band = (sub_binary - cv2.erode(sub_binary, band_k)) > 0
+    ring = _distance_ring(sub_binary, cfg.ring_width, inner=cfg.seam_band + 1)
+    ring &= ~band
     if not band.any() or not ring.any():
         return 0.0, 0.0, 0.0
 

@@ -110,6 +110,22 @@ unconditional: `WebAppStaticFiles` answers `/` with 503 + build instructions whe
   under that same lock.
 - An extender that changes the canvas rebuilds alpha from the old `(padding_l, padding_t)` geometry (new area opaque,
   never resized) and passes it through `commit(alpha=...)`, so later `/export` keeps the source alpha.
+- Canonical pixels are owned by the cache: `create` and the shape-change branch of `commit` copy (they used to hand
+  back `np.ascontiguousarray`, which aliases an already-contiguous caller array), so a caller that later writes into its
+  own frame cannot mutate an established revision. Alpha is copied for the same reason. `create`/`commit` reject a frame
+  that is not `uint8 HxWx3` with a `ValueError` naming the shape and dtype — otherwise `cv2.compare` reports an
+  unrelated "Sizes of input arguments do not match".
+- Aliases (`_aliases`, response-byte sha256 → **revision token**, not `(entry, generation)`) inherit validity from the
+  revision table: rewinding, keyframe trimming and eviction all drop the revision, so the alias misses by construction.
+  Binding a generation instead let a client that re-uploaded an old response hit a different generation's pixels after
+  branching back to the same generation number.
+- `changed_blocks` is derived, not accumulated: `_Entry.base_blocks` holds the blocks the current keyframe already
+  carries (grown whenever a dropped/trimmed undo step can no longer be reverted), each `_Step` records the blocks it
+  touched, and `_recompute_changed_blocks` rebuilds the live bitmap as `base | steps` on rewind. A monotone `|=` left
+  reverted blocks marked, so DCT export re-quantized them and drifted pixels outside the mask by up to 143/255.
+  `snapshot` rebuilds the same per-revision bitmap, so one revision exports identical bytes before and after later edits.
+- `_revisions` (global token table) and `_aliases` are pruned together with `entry.revisions`; a stale token otherwise
+  grows without bound under repeated branching and keeps an evicted entry alive through a dead key.
 
 ## Multipart forms and mask upload
 
@@ -144,8 +160,16 @@ unconditional: `WebAppStaticFiles` answers `/` with 503 + build instructions whe
 
 ## Display preview
 
-When a canonical revision exists and the result exceeds 16Mi pixels, `/inpaint` answers with a ≤16Mi JPEG display
-preview plus `X-Image-Preview: 1` and the logical size in `X-Image-Width`/`X-Image-Height` (all CORS-exposed);
+When a canonical revision exists, `/inpaint` answers with a JPEG display preview and `X-Image-Preview: 1` plus the
+logical size in `X-Image-Width`/`X-Image-Height` (all CORS-exposed). Two triggers: the result exceeds 16Mi pixels
+(it is then scaled to fit `PREVIEW_MAX_PIXELS`), or it is opaque with an area ≥ `PREVIEW_FULL_JPEG_MIN_PIXELS`
+(0.5Mi, then full resolution — source-format re-encoding costs scale with area while JPEG does not, and 4Mi as the
+old threshold left the whole 0.5–4MP phone-photo range in the most expensive tier). The source format does not decide
+this: `ext == "png"` used to gate it, which left JPEG/BMP/TIFF sources re-encoding lossily with no preview header.
+Truly translucent sources only get the resized path, never the full-resolution one — JPEG has no alpha, so a forced
+full-resolution JPEG would paint the transparent area white. Any lossy response with a revision is marked
+`X-Image-Preview: 1`, including small JPEG sources that go through `pil_to_bytes(quality=quality)`; without a revision
+(revision cache off) nothing is marked, because those bytes are the client's only copy.
 `/export`, later edits and plugin/interactive-seg inputs still read canonical pixels, never the preview bytes. A render
 whose bytes are a preview is marked `DisplayImage.preview`, and every fallback that would re-upload render bytes (the
 410 retry, export, plugin input) refuses it with `states.editSessionExpired` instead of creating a downgraded revision.
@@ -153,3 +177,16 @@ whose bytes are a preview is marked `DisplayImage.preview`, and every fallback t
 through to `pil_to_bytes`): decoding does not convert colour space, so dropping the ICC profile makes a browser read
 Adobe RGB numbers as sRGB and the preview goes visibly dark (~8% luminance) while `/export` stays correct.
 `test_display_preview_keeps_source_icc_profile` guards it.
+
+Delta preview: when the request carries a `revision` and the round actually changed pixels **in place** (same canvas),
+the response is only the changed rectangle, announced by `X-Image-Patch: x,y,w,h` in canonical pixels. The bbox is
+`Lease.delta_box`, the same `_bbox_of_diff` result `_commit_with_box` already computed for the undo step — no extra
+work. The client composites it onto the frame it just sent and still stores a full-size bitmap per round, so undo/redo,
+`capRenderHistory` and `releaseDisplayImage` are untouched. Four conditions gate it: a `revision` in the request (the
+client must own a base frame), opaque, `PREVIEW_FULL_JPEG_MIN_PIXELS ≤ area ≤ PREVIEW_MAX_PIXELS` (so display bitmap is
+1:1 and no alpha compositing or rescaling is needed), and `delta_box is not None` (outpainting changes the canvas, so its
+bbox is meaningless against the old frame). Patch bytes go through the same q92 encoder as a full frame, and each region
+is encoded once, so compositing error matches full-frame re-encoding (~1.0 mean / 21 max on an 800² gradient, measured
+against the `/export` PNG) instead of accumulating. The patch carries only the ICC profile — EXIF/DPI on a 4KB rectangle
+is pure waste. Patch bytes are **never** registered as a revision alias: they are a few KB of one rectangle, and treating
+them as a whole image would destroy the canonical entry.

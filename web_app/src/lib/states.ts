@@ -35,6 +35,7 @@ import {
   blobToImage,
   canvasToBlob,
   canvasToImage,
+  compositeImagePatch,
   createDisplayImage,
   generateMask,
   generateMaskPreview,
@@ -776,6 +777,7 @@ export const useStore = createWithEqualityFn<AppState & AppAction>()(
               revision: newRevision,
               width,
               height,
+              patch,
             } = res
             if (seed) {
               get().setSeed(parseInt(seed, 10))
@@ -787,11 +789,31 @@ export const useStore = createWithEqualityFn<AppState & AppAction>()(
             }
             // 响应可能是 ≤16Mi 的显示预览（有 revision 时），逻辑尺寸以响应头
             // 为准；解码也按显示位图尺寸做，别先落一张全分辨率位图。
-            const newRender = await createDisplayImage(
-              blobUrl,
-              blob,
-              width && height ? { width, height } : null
-            )
+            //
+            // `patch` 非空时响应字节只是上一帧某个矩形的新内容（服务端会在
+            // 「revision 命中 + 画布尺寸不变 + 不透明 1:1」时才这么做），叠到
+            // 请求时的那一帧上就是新的一整帧。叠不了就报错而不是画一张错位的图：
+            // 服务端只在这三个前提成立时回 patch，尺寸不一致说明客户端状态已被
+            // 别的路径改过。
+            if (patch && !targetRender) {
+              // 服务端只在请求带 revision 时回 patch，而 revision 只能来自
+              // targetRender：走到这里说明两边画像已经不一致，宁可报错也不能把
+              // 一块补丁当整帧解出来。
+              throw new Error("received an image patch without a base frame")
+            }
+            const newRender = patch
+              ? await compositeImagePatch(
+                  targetRender!,
+                  blobUrl,
+                  blob,
+                  patch,
+                  width && height ? { width, height } : null
+                )
+              : await createDisplayImage(
+                  blobUrl,
+                  blob,
+                  width && height ? { width, height } : null
+                )
             newRender.preview = res.preview === true
             // 若期间用户切换了图片，丢弃过期结果，避免污染新图片的编辑器状态
             // （否则会出现新图片上显示旧图渲染结果 / 画布尺寸错乱等"画笔消失"现象）

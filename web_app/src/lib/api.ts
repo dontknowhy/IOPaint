@@ -101,6 +101,8 @@ export interface InpaintResponse {
   height?: number
   /** 响应字节是显示预览（`X-Image-Preview: 1`），canonical 像素只在 revision 里。 */
   preview: boolean
+  /** 响应字节只是画布上一块矩形（`X-Image-Patch: x,y,w,h`）；否则整帧。 */
+  patch: Rect | null
 }
 
 function headerInt(value: unknown): number | undefined {
@@ -109,6 +111,26 @@ function headerInt(value: unknown): number | undefined {
   }
   const parsed = Number(value)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+}
+
+/** `X-Image-Patch: x,y,w,h` → Rect；缺字段或非法值一律当整帧（返回 null）。 */
+function headerPatch(value: unknown): Rect | null {
+  if (typeof value !== "string") {
+    return null
+  }
+  const parts = value.split(",")
+  if (parts.length !== 4) {
+    return null
+  }
+  const [x, y, w, h] = parts.map((part) => Number(part))
+  if (
+    ![x, y, w, h].every((n) => Number.isFinite(n) && n >= 0) ||
+    w === 0 ||
+    h === 0
+  ) {
+    return null
+  }
+  return { x, y, width: w, height: h }
 }
 
 export default async function inpaint(
@@ -207,6 +229,7 @@ export default async function inpaint(
     width: headerInt(res.headers["x-image-width"]),
     height: headerInt(res.headers["x-image-height"]),
     preview: res.headers["x-image-preview"] === "1",
+    patch: headerPatch(res.headers["x-image-patch"]),
   }
 }
 

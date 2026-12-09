@@ -109,10 +109,35 @@ def _fresh_page(browser_instance, iopaint_server):
     return ctx, pg
 
 
-def _draw_stroke(page_obj, dx=40):
-    """在画布中心横着划一笔并松手（auto 模式下松手即触发 /inpaint）。"""
+def _upload_pattern_image(page_obj: Any, tmp_path: Path) -> None:
+    """上传 800² 棋盘格 PNG：不透明且面积（0.61Mi）越过 PREVIEW_FULL_JPEG_MIN_PIXELS，
+    于是每轮都走全分辨率显示预览，delta 分支的前提才成立。棋盘格保证 cv2 补出来的
+    像素与周围不同（纯色图上可能没有像素变化，就没有 patch）。"""
+    import numpy as np
+
+    yy, xx = np.mgrid[0:800, 0:800]
+    arr = np.stack(
+        [
+            40 + 180 * ((xx // 10) % 2),
+            50 + 170 * ((yy // 12) % 2),
+            90 + 0 * xx,
+        ],
+        axis=-1,
+    )
+    img = tmp_path / "pattern.png"
+    from PIL import Image
+    Image.fromarray(np.clip(arr, 0, 255).astype("uint8")).save(str(img))
+    page_obj.locator('input[type="file"]').first.set_input_files(str(img))
+    page_obj.locator("canvas").first.wait_for(state="visible", timeout=10000)
+
+
+def _draw_stroke(page_obj: Any, dx: int = 40, dy: int = 0) -> None:
+    """在画布中心横着划一笔并松手（auto 模式下松手即触发 /inpaint）。
+
+    `dy` 把整笔往下错开：同一位置重画会让 cv2 算出几乎相同的像素，
+    canonical 无变化 → 服务端不回 patch。"""
     bb = page_obj.locator("canvas").first.bounding_box()
-    cx, cy = bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2
+    cx, cy = bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2 + dy
     page_obj.mouse.move(cx - dx, cy)
     page_obj.mouse.down()
     page_obj.mouse.move(cx + dx, cy, steps=10)
@@ -915,6 +940,147 @@ class TestLosslessRevision:
         # 必须解码上传字节，能 200 就证明源图字节确实重新上传了。
         assert payload.get("image") is not None, "undo 后没有重新上传源图字节"
         assert second_info.value.status == 200
+
+        ctx.close()
+
+
+class TestDeltaPreview:
+    """第二轮起的响应体只含改动矩形（`X-Image-Patch`），前端把它叠到上一帧上。
+
+    这里守的是浏览器里那段合成：`compositeImagePatch` 按 canonical 坐标把补丁
+    画进新画布。画错位置（轴搞反 / 缩放口径不一致 / 把补丁当整帧解）时，补丁
+    矩形**之外**的像素会跟着变——所以断言「矩形外逐像素不变、矩形内确有变化」，
+    而不是只断言 200 和字节数。
+    """
+
+    # 全画布 ± 矩形内两处统计；矩形内只扫 h*w 个像素，矩形外扫其余部分。
+    _DIFF_JS = """
+        ([x, y, w, h, insideOnly]) => {
+            const canvas = document.querySelectorAll('canvas')[0]
+            if (!canvas) return { error: 'no canvas' }
+            const { __baseW: bw, __baseH: bh, __baseline: base } = window
+            if (canvas.width !== bw || canvas.height !== bh) {
+                return { error: `size ${canvas.width}x${canvas.height}` }
+            }
+            const now = canvas.getContext('2d').getImageData(0, 0, bw, bh).data
+            let inside = 0
+            let outside = 0
+            for (let py = 0; py < bh; py++) {
+                for (let px = 0; px < bw; px++) {
+                    const i = (py * bw + px) * 4
+                    if (
+                        now[i] === base[i] &&
+                        now[i + 1] === base[i + 1] &&
+                        now[i + 2] === base[i + 2] &&
+                        now[i + 3] === base[i + 3]
+                    ) {
+                        continue
+                    }
+                    if (px >= x && px < x + w && py >= y && py < y + h) {
+                        inside += 1
+                    } else if (!insideOnly) {
+                        outside += 1
+                    }
+                }
+            }
+            return { inside, outside, width: bw, height: bh }
+        }
+    """
+
+    # 矩形内是否有像素变化（wait_for_function 要布尔：上面那个返回对象，永远真）
+    _INSIDE_CHANGED_JS = """
+        ([x, y, w, h]) => {
+            const canvas = document.querySelectorAll('canvas')[0]
+            if (!canvas) return false
+            const { __baseW: bw, __baseH: bh, __baseline: base } = window
+            if (canvas.width !== bw || canvas.height !== bh) return false
+            const now = canvas.getContext('2d').getImageData(0, 0, bw, bh).data
+            for (let py = y; py < y + h; py++) {
+                for (let px = x; px < x + w; px++) {
+                    const i = (py * bw + px) * 4
+                    if (
+                        now[i] !== base[i] ||
+                        now[i + 1] !== base[i + 1] ||
+                        now[i + 2] !== base[i + 2] ||
+                        now[i + 3] !== base[i + 3]
+                    ) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    """
+
+    def test_patch_is_composited_at_its_rect(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+        _upload_pattern_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        with pg.expect_response("**/inpaint", timeout=20000) as first_info:
+            _draw_stroke(pg)
+        first = first_info.value
+        assert first.status == 200, f"第一轮 /inpaint 返回 {first.status}"
+        assert "x-image-patch" not in first.headers, "首轮没有上一帧可叠，不该回补丁"
+        assert first.headers.get("x-revision"), "第一轮响应缺少 X-Revision"
+        expect(_save_button(pg)).to_be_enabled(timeout=10000)
+        _wait_interactive(pg)
+
+        pg.evaluate(
+            """() => {
+                const canvas = document.querySelectorAll('canvas')[0]
+                window.__baseW = canvas.width
+                window.__baseH = canvas.height
+                window.__baseline = canvas
+                    .getContext('2d')
+                    .getImageData(0, 0, canvas.width, canvas.height)
+                    .data.slice()
+            }"""
+        )
+
+        with pg.expect_request("**/inpaint", timeout=20000) as req_info:
+            with pg.expect_response("**/inpaint", timeout=20000) as second_info:
+                _draw_stroke(pg, dx=30, dy=20)
+
+        second = second_info.value
+        assert second.status == 200, f"第二轮 /inpaint 返回 {second.status}"
+        raw = second.headers.get("x-image-patch")
+        assert raw, "第二轮没有回 delta 补丁（棋盘格上按说一定有像素变化）"
+        x, y, w, h = (int(part) for part in raw.split(","))
+        # 补丁是响应体，整帧不会再回来
+        assert len(second.body()) * 4 < len(first.body()), (
+            f"第二轮响应体 {len(second.body())}B 相对首轮 {len(first.body())}B 不够小，"
+            "看起来回的是整帧而不是补丁"
+        )
+
+        # 补丁字节不能被当成源图重传：合成后的 render 仍带 revision
+        payload = _inpaint_payload(req_info.value)
+        assert "image" not in payload, "第二轮仍在上传整张图片"
+        assert payload.get("revision") == first.headers.get("x-revision")
+
+        _wait_mask_cleared(pg)
+        # 等合成真正落到画布上：只扫矩形内部，矩形小所以很便宜
+        pg.wait_for_function(
+            self._INSIDE_CHANGED_JS, arg=[x, y, w, h], timeout=10000
+        )
+        stats = pg.evaluate(self._DIFF_JS, [x, y, w, h, False])
+        assert "error" not in stats, stats
+        assert stats["inside"] > 0, f"补丁矩形 {raw} 内没有任何像素变化"
+        assert stats["outside"] == 0, (
+            f"补丁矩形 {raw} 之外有 {stats['outside']} 个像素变了："
+            "补丁被画到了正确矩形以外（坐标或缩放口径不一致）"
+        )
+
+        # 第三轮：合成过的帧也必须只带 revision，不能把补丁/合成字节当源图上传
+        _wait_interactive(pg)
+        with pg.expect_request("**/inpaint", timeout=20000) as third_req:
+            with pg.expect_response("**/inpaint", timeout=20000):
+                _draw_stroke(pg, dx=40, dy=-25)
+        third_payload = _inpaint_payload(third_req.value)
+        assert "image" not in third_payload, "合成过的一帧之后又回退成上传字节了"
+        assert third_payload.get("revision") == second.headers.get("x-revision")
 
         ctx.close()
 

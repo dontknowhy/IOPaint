@@ -1,7 +1,7 @@
 import { type ClassValue, clsx } from "clsx"
 import { SyntheticEvent } from "react"
 import { twMerge } from "tailwind-merge"
-import { DisplayImage, Line, LineGroup, MaskStroke, Point } from "./types"
+import { DisplayImage, Line, LineGroup, MaskStroke, Point, Rect } from "./types"
 import {
   BRUSH_COLOR,
   IMAGE_CANVAS_MAX_PIXELS,
@@ -436,6 +436,91 @@ export function releaseDisplayImage(image: DisplayImage | null | undefined) {
   } else if (bitmap instanceof HTMLCanvasElement) {
     bitmap.width = 0
     bitmap.height = 0
+  }
+}
+
+function closeIfBitmap(source: CanvasImageSource) {
+  // jsdom / 旧浏览器可能根本没有 ImageBitmap：直接 `instanceof` 会抛
+  // ReferenceError，所以先判全局是否存在。
+  if (typeof ImageBitmap !== "undefined" && source instanceof ImageBitmap) {
+    source.close()
+  }
+}
+
+/**
+ * 把一块 patch 字节叠到上一帧上，得到新的整帧显示位图。
+ *
+ * 服务端只在「revision 命中 + 画布尺寸不变 + 不透明且逻辑像素与显示位图 1:1」时
+ * 回 `X-Image-Patch`（见 api.py 的 delta 预览分支），所以这里只需把 patch
+ * 按 canonical 坐标画进新画布、其余像素仍然是上一帧的值。
+ *
+ * 每轮依旧产出一张独立的全尺寸位图：undo/redo、`capRenderHistory`、
+ * `releaseDisplayImage` 全部不用改。`previous` 只被读，不会被释放。
+ *
+ * 尺寸不一致说明调用方前提不成立（上一帧被缩放或换过图），此时抛错而不是
+ * 画出一张错位的图。
+ */
+export async function compositeImagePatch(
+  previous: DisplayImage,
+  src: string,
+  blob: Blob,
+  patch: Rect,
+  logicalSize: { width: number; height: number } | null
+): Promise<DisplayImage> {
+  const logical = logicalSize ?? {
+    width: previous.logicalWidth,
+    height: previous.logicalHeight,
+  }
+  if (
+    previous.width !== logical.width ||
+    previous.height !== logical.height
+  ) {
+    throw new Error("patch requires a 1:1 display bitmap")
+  }
+  if (
+    patch.x + patch.width > logical.width ||
+    patch.y + patch.height > logical.height
+  ) {
+    throw new Error("patch is outside the image bounds")
+  }
+
+  let piece: CanvasImageSource
+  if (typeof createImageBitmap === "function") {
+    try {
+      piece = await createImageBitmap(blob, {
+        imageOrientation: "from-image",
+      })
+    } catch (e) {
+      console.warn("createImageBitmap patch failed, falling back", e)
+      piece = await loadImageFromSrc(src)
+    }
+  } else {
+    piece = await loadImageFromSrc(src)
+  }
+
+  const canvas = document.createElement("canvas")
+  canvas.width = previous.width
+  canvas.height = previous.height
+  const ctx = canvas.getContext("2d")
+  if (!ctx) {
+    closeIfBitmap(piece)
+    throw new Error("could not retrieve display canvas")
+  }
+  ctx.drawImage(previous.bitmap, 0, 0)
+  // high：patch 与画布同尺寸时是 1:1 拷贝，缩放分支只在服务端与客户端的
+  // 尺寸口径万一不一致时才会走到，宁可慢也要不糊。
+  ctx.imageSmoothingQuality = "high"
+  ctx.drawImage(piece, patch.x, patch.y, patch.width, patch.height)
+  closeIfBitmap(piece)
+
+  return {
+    src,
+    bitmap: canvas,
+    width: canvas.width,
+    height: canvas.height,
+    logicalWidth: logical.width,
+    logicalHeight: logical.height,
+    preview: true,
   }
 }
 

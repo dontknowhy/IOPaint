@@ -10,6 +10,7 @@ from typing import Any, Tuple
 
 import numpy as np
 import pytest
+import cv2
 from fastapi import FastAPI
 from PIL import Image
 
@@ -94,6 +95,34 @@ def noise_patch(seed: int = 7, size: int = 200) -> Tuple[np.ndarray, np.ndarray]
     return image, mask
 
 
+def _reference_paste(
+    inpaint_result: np.ndarray,
+    result: np.ndarray,
+    mask: np.ndarray,
+    cfg: DynamicContextConfig,
+) -> None:
+    """改前 `_paste_mask_region` 的整区 float 混合，作为等价性基准。
+
+    只在测试里用：它不跟限域/分块优化，故意保留“整窗两份 float32 临时量 + 整环
+    fancy-index”的原始写法。result 为 uint8 或 float32 都能跑。
+    """
+    binary = (mask >= 127).astype(np.float32)
+    feather = int(cfg.paste_feather)
+    if feather > 0:
+        k = 2 * feather + 1
+        alpha = np.maximum(cv2.GaussianBlur(binary, (k, k), 0), binary)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        region = cv2.dilate(binary.astype(np.uint8), kernel) > 0
+    else:
+        alpha = binary
+        region = binary > 0
+    blended = (
+        result.astype(np.float32) * alpha[:, :, np.newaxis]
+        + inpaint_result.astype(np.float32) * (1.0 - alpha[:, :, np.newaxis])
+    )
+    inpaint_result[region] = blended.astype(np.uint8)[region]
+
+
 # ---------------------------------------------------------------------------
 # 几何决策
 # ---------------------------------------------------------------------------
@@ -143,6 +172,49 @@ class TestGeometry:
         decision = decide_context(image, mask, (0, 0, 100, 100), dynamic_cfg())
         assert "ring_empty" in decision.flags
         assert decision.complexity == 0.0
+
+    def test_ring_is_isotropic_distance_band(self) -> None:
+        """ring = 到 mask 的欧氏距离落在 (0, ring_width] 内的背景像素。
+
+        用解析距离校验：方形 mask 的 ring 是四角为圆弧的方框。按结构元做离散
+        膨胀时角上的形状取决于椭圆 kernel 的离散化，换尺寸就会跳变；距离变换
+        给出的是各向同性距离，所以四个角严格按欧氏距离取整。
+        """
+        size = 64
+        radius = 4
+        mask = np.zeros((size, size), np.uint8)
+        mask[28:36, 28:36] = 255
+        image = np.zeros((size, size, 3), np.uint8)
+
+        metrics = ring_metrics(image, mask, dynamic_cfg(ring_width=radius))
+
+        yy, xx = np.mgrid[0:size, 0:size]
+        dy = np.maximum(np.maximum(28 - yy, yy - 35), 0)
+        dx = np.maximum(np.maximum(28 - xx, xx - 35), 0)
+        expected = (np.hypot(dy, dx) <= radius) & (mask < 127)
+        assert metrics.ring_pixels == int(expected.sum())
+        # 方形 kernel 会把四个角算成方块（多出 4 个像素），椭圆 kernel 少算
+        assert metrics.ring_pixels != int(
+            (((dy <= radius) & (dx <= radius)) & (mask < 127)).sum()
+        )
+
+    def test_global_area_ratio_is_honored(self) -> None:
+        """多轮廓调用方只算一次全局面积比，传进来的值必须真的被用上。"""
+        image, mask = flat_case()
+        cfg = dynamic_cfg()
+        implicit = decide_context(image, mask, (180, 180, 220, 220), cfg)
+        explicit = decide_context(
+            image,
+            mask,
+            (180, 180, 220, 220),
+            cfg,
+            area_ratio=mask_area_ratio(mask),
+        )
+        assert explicit.to_dict() == implicit.to_dict()
+        # 换成高面积档：几何 padding 必须跟着变，证明参数没被忽略
+        passed = decide_context(image, mask, (180, 180, 220, 220), cfg, area_ratio=0.2)
+        assert passed.area_ratio == 0.2
+        assert passed.geometry_pad == cfg.area_high_pad
 
     def test_deterministic(self) -> None:
         image, mask = noise_patch()
@@ -226,6 +298,80 @@ class TestDynamicCall:
         # 离 mask 足够远的地方逐像素保持原图
         assert np.all(out[:140, :, :] == 0)
 
+    def test_paste_feather_stops_at_ring(self) -> None:
+        """羽化只改 mask 外 paste_feather 像素内的一圈，再远一个像素都不碰。"""
+        image = np.zeros((80, 80, 3), np.uint8)
+        mask = np.zeros((80, 80), np.uint8)
+        mask[30:50, 30:50] = 255
+        result = np.full((80, 80, 3), 200, np.uint8)
+
+        InpaintModel._paste_mask_region(
+            image, result, mask, (0, 0, 80, 80), dynamic_cfg(paste_feather=3)
+        )
+
+        assert np.all(image[30:50, 30:50] == 200)
+        # 距离 mask 3 像素（羽化圈内）开始变亮，且是混合值而非整块 200
+        assert 0 < int(image[35, 27, 0]) < 200
+        # 距离 4 像素以外逐像素保持原图
+        assert np.all(image[:, :26] == 0)
+        assert np.all(image[:, 54:] == 0)
+        assert np.all(image[:26] == 0)
+
+
+    def test_paste_feather_zero_copies_mask_only(self) -> None:
+        """`paste_feather=0` 时只整块拷贝 mask 内部，mask 一个像素都不外溢。"""
+        image = np.zeros((80, 80, 3), np.uint8)
+        mask = np.zeros((80, 80), np.uint8)
+        mask[30:50, 30:50] = 255
+        result = np.full((80, 80, 3), 200, np.uint8)
+
+        InpaintModel._paste_mask_region(
+            image, result, mask, (0, 0, 80, 80), dynamic_cfg(paste_feather=0)
+        )
+
+        assert np.all(image[30:50, 30:50] == 200)
+        outside = np.ones((80, 80), bool)
+        outside[30:50, 30:50] = False
+        assert np.all(image[outside] == 0)
+
+    def test_float_result_paste_keeps_original_rounding(self) -> None:
+        """float32 结果（diffusion + sd_keep_unmasked_area）仍走“混合后一次量化”。
+
+        把 float 先压成 uint8 再混合会多一次舍入：随机结果 + 非整数 alpha 上会有
+        几百个像素差 1（实测 200² 斜线上 374 个）。这条路径必须与改前的整区 float
+        混合逐像素一致。
+        """
+        rng = np.random.default_rng(3)
+        image = rng.integers(0, 256, (200, 200, 3), dtype=np.uint8)
+        mask = np.zeros((200, 200), np.uint8)
+        cv2.line(mask, (10, 10), (190, 190), 255, 7)
+        result = (rng.random((200, 200, 3)) * 255).astype(np.float32)
+        cfg = dynamic_cfg(paste_feather=3)
+
+        expected = image.copy()
+        _reference_paste(expected, result, mask, cfg)
+
+        InpaintModel._paste_mask_region(image, result, mask, (0, 0, 200, 200), cfg)
+
+        assert np.array_equal(image, expected)
+
+    def test_tiled_blend_matches_single_pass(self) -> None:
+        """羽化环横跨多个 `_PASTE_TILE` 块时，分块混合与整环混合逐像素相同。"""
+        height = width = 384
+        image = np.zeros((height, width, 3), np.uint8)
+        mask = np.zeros((height, width), np.uint8)
+        # 一条够长的斜线：bbox 宽度超过 3 个 tile，羽化环跨越多个块
+        cv2.line(mask, (20, 20), (width - 20, height - 20), 255, 9)
+        rng = np.random.default_rng(7)
+        result = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+        cfg = dynamic_cfg(paste_feather=3)
+
+        expected = image.copy()
+        _reference_paste(expected, result, mask, cfg)
+
+        InpaintModel._paste_mask_region(image, result, mask, (0, 0, width, height), cfg)
+        assert np.array_equal(image, expected)
+
     def test_two_contours_two_windows(self) -> None:
         model = RecordingErase()
         image = np.zeros((400, 400, 3), np.uint8)
@@ -296,6 +442,25 @@ class TestSeamScore:
         cfg = dynamic_cfg(min_pad=64, max_pad=512)
         assert seam_rerun_pad(128, cfg) == 192
         assert seam_rerun_pad(400, cfg) == 512
+
+    def test_score_ignores_window_away_from_ring(self) -> None:
+        """band/ring 只可能在 mask 附近，窗口其余内容不影响分数。
+
+        这条固定了 `seam_score` 只算 bbox 子矩形的等价性：把同一块掩膜放到更大
+        画布的角落、远处填上完全不同的内容，分数必须一字不差。
+        """
+        image, mask = textured_case()
+        bgr = cv2_bgr(image)
+        score = seam_score(bgr, mask, dynamic_cfg())
+
+        big = np.zeros((1600, 1600, 3), np.uint8)
+        big[:400, :400] = bgr
+        big[600:, 600:] = 255  # 远处的高频内容：一旦被算进去分数就会变
+        big_mask = np.zeros((1600, 1600), np.uint8)
+        big_mask[:400, :400] = mask
+        assert seam_score(big, big_mask, dynamic_cfg()) == pytest.approx(
+            score, abs=1e-6
+        )
 
 
 def gradient_case(

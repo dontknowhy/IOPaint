@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from "vitest"
 import {
   buildDownloadName,
+  compositeImagePatch,
   drawLineWithinRect,
   drawLines,
   extFromMime,
@@ -573,5 +574,119 @@ describe("releaseDisplayImage", () => {
     expect(() =>
       releaseDisplayImage(asDisplay(document.createElement("img")))
     ).not.toThrow()
+  })
+})
+
+describe("compositeImagePatch", () => {
+  // 假位图：只记录被画到哪里，不需要真的像素。
+  const fakeBitmap = () => ({ tag: "bitmap" }) as unknown as CanvasImageSource
+
+  const display = (over: Partial<Record<string, unknown>> = {}) =>
+    ({
+      src: "blob:base",
+      bitmap: fakeBitmap(),
+      width: 64,
+      height: 64,
+      logicalWidth: 64,
+      logicalHeight: 64,
+      ...over,
+    }) as Parameters<typeof compositeImagePatch>[0]
+
+  /** 记录 drawImage 调用的假 2d 上下文（jsdom 没有 canvas 后端）。 */
+  function stubCanvas() {
+    const draws: unknown[][] = []
+    const ctx = {
+      drawImage: (...args: unknown[]) => draws.push(args),
+      imageSmoothingQuality: "low",
+    }
+    const spy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue(ctx as unknown as CanvasRenderingContext2D)
+    return { draws, ctx, spy }
+  }
+
+  it("draws the base frame then the patch at canonical coordinates", async () => {
+    const { draws, spy } = stubCanvas()
+    vi.stubGlobal("createImageBitmap", async () => fakeBitmap())
+    const base = display()
+    try {
+      const out = await compositeImagePatch(
+        base,
+        "blob:next",
+        new Blob([]),
+        { x: 8, y: 4, width: 16, height: 12 },
+        { width: 64, height: 64 }
+      )
+      // 第一笔是整帧底图，第二笔才是补丁，坐标必须原样来自 header
+      expect(draws.length).toBe(2)
+      expect(draws[0][0]).toBe(base.bitmap)
+      expect(draws[1].slice(1)).toEqual([8, 4, 16, 12])
+      expect(out.src).toBe("blob:next")
+      expect(out.width).toBe(64)
+      expect(out.height).toBe(64)
+      expect(out.logicalWidth).toBe(64)
+      expect(out.logicalHeight).toBe(64)
+      // 输出仍是“有损显示预览”：canonical 只在 revision 里
+      expect(out.preview).toBe(true)
+    } finally {
+      spy.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("rejects a base frame that is not 1:1 with the logical size", async () => {
+    // 服务端只在显示位图与逻辑像素 1:1 时才回 patch；上一帧被缩放过说明前提
+    // 已不成立，宁可报错也不要画一张错位的图。
+    await expect(
+      compositeImagePatch(
+        display({ width: 32, height: 32 }),
+        "blob:next",
+        new Blob([]),
+        { x: 0, y: 0, width: 8, height: 8 },
+        { width: 64, height: 64 }
+      )
+    ).rejects.toThrow("1:1")
+  })
+
+  it("rejects a patch outside the image bounds", async () => {
+    await expect(
+      compositeImagePatch(
+        display(),
+        "blob:next",
+        new Blob([]),
+        { x: 60, y: 60, width: 8, height: 8 },
+        { width: 64, height: 64 }
+      )
+    ).rejects.toThrow("outside")
+  })
+
+  it("falls back to a full decode when createImageBitmap is unavailable", async () => {
+    const { draws, spy } = stubCanvas()
+    vi.stubGlobal("createImageBitmap", undefined)
+    // 回退路径走 <img>：jsdom 不真正加载 blob，手动触发 onload。
+    const realImage = globalThis.Image
+    class FakeImage {
+      onload: (() => void) | null = null
+      onerror: ((e: unknown) => void) | null = null
+      set src(_value: string) {
+        this.onload?.()
+      }
+    }
+    vi.stubGlobal("Image", FakeImage)
+    try {
+      await compositeImagePatch(
+        display(),
+        "blob:next",
+        new Blob([]),
+        { x: 1, y: 2, width: 3, height: 4 },
+        null
+      )
+      expect(draws.length).toBe(2)
+      expect(draws[1].slice(1)).toEqual([1, 2, 3, 4])
+    } finally {
+      vi.stubGlobal("Image", realImage)
+      spy.mockRestore()
+      vi.unstubAllGlobals()
+    }
   })
 })

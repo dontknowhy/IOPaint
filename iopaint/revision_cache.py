@@ -24,6 +24,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
+import cv2
 import numpy as np
 from loguru import logger
 
@@ -52,12 +53,16 @@ class _Step:
     compressed: Optional[bytes] = None
     shape: Tuple[int, ...] = ()
     dtype: str = "uint8"
+    # 这一步覆盖的 8x8 luma 块（bool 位图）。回退/裁剪后靠它把
+    # `_Entry.changed_blocks` 精确重算回来，见 `_recompute_changed_blocks_locked`。
+    blocks: Optional[np.ndarray] = None
 
     @property
     def nbytes(self) -> int:
+        total = 0 if self.blocks is None else int(self.blocks.nbytes)
         if self.compressed is not None:
-            return len(self.compressed)
-        return 0 if self.before is None else int(self.before.nbytes)
+            return total + len(self.compressed)
+        return total + (0 if self.before is None else int(self.before.nbytes))
 
     def materialize(self) -> np.ndarray:
         if self.before is not None:
@@ -78,6 +83,9 @@ class _Entry:
     source_bytes: Optional[bytes]
     # 掩膜外 DCT 导出用：以 8x8 luma 块为粒度的“曾经改过”位图
     changed_blocks: np.ndarray
+    # keyframe 基线（floor 那一代）已经改过的块。裁剪掉最老的撤销补丁时
+    # 它的块并进这里，所以"改过"永远不会因为丢掉历史而丢失。
+    base_blocks: Optional[np.ndarray] = None
     generation: int = 0
     floor: int = 0
     steps: list[_Step] = field(default_factory=list)
@@ -93,6 +101,8 @@ class _Entry:
         if self.alpha is not None:
             total += self.alpha.nbytes
         total += self.changed_blocks.nbytes
+        if self.base_blocks is not None:
+            total += self.base_blocks.nbytes
         if self.source_bytes is not None:
             total += len(self.source_bytes)
         for step in self.steps:
@@ -106,12 +116,51 @@ def _changed_block_mask(diff: np.ndarray) -> np.ndarray:
     bh = (h + 7) // 8
     bw = (w + 7) // 8
     out = np.zeros((bh, bw), dtype=bool)
-    hh, ww = bh * 8, bw * 8
-    if hh != h or ww != w:
-        padded = np.zeros((hh, ww), dtype=bool)
-        padded[:h, :w] = diff
-        diff = padded
-    out[:] = diff.reshape(bh, 8, bw, 8).any(axis=(1, 3))
+    # 只在变化的行列范围内做 8x8 归约：
+    rows = np.flatnonzero(diff.any(axis=1))
+    if rows.size == 0:
+        return out
+    cols = np.flatnonzero(diff.any(axis=0))
+    # 扩到 8 对齐的块边界，块外的部分本来就没有变化，不需要参与归约。
+    by1, by2 = int(rows[0]) // 8, int(rows[-1]) // 8 + 1
+    bx1, bx2 = int(cols[0]) // 8, int(cols[-1]) // 8 + 1
+    sub = diff[by1 * 8 : min(h, by2 * 8), bx1 * 8 : min(w, bx2 * 8)]
+    padded = np.zeros(((by2 - by1) * 8, (bx2 - bx1) * 8), dtype=bool)
+    padded[: sub.shape[0], : sub.shape[1]] = sub
+    out[by1:by2, bx1:bx2] = padded.reshape(by2 - by1, 8, bx2 - bx1, 8).any(
+        axis=(1, 3)
+    )
+    return out
+
+
+def _validate_frame(frame: np.ndarray, what: str) -> None:
+    """canonical 帧必须是 uint8 HxWx3。
+
+    尺寸相同但 dtype 不同（uint16/float）时，`_channel_diff` 里的 `cv2.compare`
+    会报一条 “Sizes of input arguments do not match” 的矩阵错误，跟真实原因无关；
+    这里提前给出能直接定位的值。
+    """
+    if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
+        raise ValueError(
+            f"canonical {what} must be uint8 HxWx3, got {frame.shape} {frame.dtype}"
+        )
+
+
+def _recompute_changed_blocks(entry: "_Entry") -> np.ndarray:
+    """`base_blocks | 所有存活补丁的块`。
+
+    回退会弹掉补丁，那些块就必须从“改过”里退回；否则 DCT 局部导出会把已撤销
+    的块重新量化，掩膜外像素整体变一档（实测最大 143/255）。调用方需持有
+    entry.lock。
+    """
+    out = (
+        np.zeros_like(entry.changed_blocks)
+        if entry.base_blocks is None
+        else entry.base_blocks.copy()
+    )
+    for step in entry.steps:
+        if step.blocks is not None:
+            out |= step.blocks
     return out
 
 
@@ -123,20 +172,36 @@ def _bbox_of_diff(diff: np.ndarray) -> Optional[Box]:
     return int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1
 
 
+def _channel_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """逐像素「任一通道不同」的布尔图。
+
+    `np.any(a != b, axis=2)` 会先分配一份 (H,W,3) 的临时布尔数组再归约，12MP
+    实测 155ms；`cv2.compare` 逐通道比完在 (H,W) 上做 OR，同帧 59ms，两条路
+    的结果逐像素相同。传进来的常是行切片（非连续），cv2 自己处理 step。
+    """
+    diff = cv2.compare(a[:, :, 0], b[:, :, 0], cv2.CMP_NE)
+    for c in (1, 2):
+        diff = cv2.bitwise_or(
+            diff, cv2.compare(a[:, :, c], b[:, :, c], cv2.CMP_NE)
+        )
+    return diff.astype(bool)
+
+
 def _outside_equal(
     canonical: np.ndarray, result: np.ndarray, region: Box
 ) -> bool:
     """矩形之外的像素是否逐字节相同。
 
-    `tobytes()` 走 memcpy/memcmp，比 12MP 的全帧 `!=`（实测 158ms）快一个
-    数量级；只要盒外全部相同，盒内那把比较就等于整帧比较的结果。
+    只要盒外全部相同，盒内那把比较就等于整帧比较的结果。逐段比较用
+    `np.array_equal`（带 stride 的视图直接比，不materialize）：12MP 上四段
+    合计 8ms，比四段 `tobytes()` 的 15ms 快——后者要拷出 36MB 再 memcmp。
     """
     x1, y1, x2, y2 = region
     return (
-        canonical[:y1].tobytes() == result[:y1].tobytes()
-        and canonical[y2:].tobytes() == result[y2:].tobytes()
-        and canonical[y1:y2, :x1].tobytes() == result[y1:y2, :x1].tobytes()
-        and canonical[y1:y2, x2:].tobytes() == result[y1:y2, x2:].tobytes()
+        np.array_equal(canonical[:y1], result[:y1])
+        and np.array_equal(canonical[y2:], result[y2:])
+        and np.array_equal(canonical[y1:y2, :x1], result[y1:y2, :x1])
+        and np.array_equal(canonical[y1:y2, x2:], result[y1:y2, x2:])
     )
 
 
@@ -158,11 +223,11 @@ def _diff_hinted(
             canonical, result, (x1, y1, x2, y2)
         ):
             diff = np.zeros((h, w), dtype=bool)
-            diff[y1:y2, x1:x2] = np.any(
-                result[y1:y2, x1:x2] != canonical[y1:y2, x1:x2], axis=2
+            diff[y1:y2, x1:x2] = _channel_diff(
+                result[y1:y2, x1:x2], canonical[y1:y2, x1:x2]
             )
             return diff
-    return np.any(result != canonical, axis=2)
+    return _channel_diff(result, canonical)
 
 
 class Lease:
@@ -176,6 +241,9 @@ class Lease:
         self.cache = cache
         self.entry = entry
         self._committed = False
+        # 最近一次 commit 真正改写的矩形（逻辑像素）。画布尺寸变化（outpainting）
+        # 与“无变化”都是 None —— 前者必须回全帧，后者没有内容可回。
+        self.delta_box: Optional[Box] = None
 
     @property
     def image(self) -> np.ndarray:
@@ -228,7 +296,10 @@ class Lease:
         只在这个矩形内做逐像素比较，盒外仍逐字节校验，校验不过就退回全帧比较。
         因此猜小了只损失速度，不会漏掉变化。
         """
-        rev = self.cache._commit(self.entry, result_rgb, alpha=alpha, region=region)
+        rev, box = self.cache._commit_with_box(
+            self.entry, result_rgb, alpha=alpha, region=region
+        )
+        self.delta_box = box
         self._committed = True
         return rev
 
@@ -256,7 +327,10 @@ class RevisionCache:
         self._lock = threading.RLock()
         self._entries: "OrderedDict[str, _Entry]" = OrderedDict()
         self._revisions: Dict[str, _Entry] = {}
-        self._aliases: "OrderedDict[str, Tuple[_Entry, int]]" = OrderedDict()
+        # 响应字节 sha256 → revision token（不是 (entry, gen)）：分支/回退会把失效
+        # revision 同时从表里删掉，别名跟着变成 miss。绑 generation 会让“回退到
+        # gen0 后重新提交出另一份 gen1”的旧别名命中别人的内容。
+        self._aliases: "OrderedDict[str, str]" = OrderedDict()
         self._evicted_hashes: "OrderedDict[str, None]" = OrderedDict()
         self._ever_created = 0
         self._bytes = 0
@@ -297,23 +371,20 @@ class RevisionCache:
         if not token:
             return None
         if by_hash:
-            hit = self._aliases.get(token)
-            if hit is None:
+            # 别名存的是 revision token，解析它就走 revision 那套有效性规则：
+            # 被回退/裁剪逐出时别名自动 miss，不需要另外维护清道夫。
+            token = self._aliases.get(token)
+            if token is None:
                 return None
-            entry, gen = hit
-            if gen < entry.floor or gen > entry.generation:
-                return None
-        else:
-            found = self._revisions.get(token)
-            if found is None:
-                return None
-            gen_opt = found.revisions.get(token)
-            if gen_opt is None or gen_opt < found.floor:
-                return None
-            entry, gen = found, gen_opt
-        entry.last_used = time.monotonic()
-        self._entries.move_to_end(str(id(entry)))
-        return entry, gen
+        found = self._revisions.get(token)
+        if found is None:
+            return None
+        gen = found.revisions.get(token)
+        if gen is None or gen < found.floor:
+            return None
+        found.last_used = time.monotonic()
+        self._entries.move_to_end(str(id(found)))
+        return found, gen
 
     def _begin(self, token: Optional[str], by_hash: bool) -> Optional[Lease]:
         with self._lock:
@@ -401,10 +472,16 @@ class RevisionCache:
             with self._lock:
                 self._bytes -= step.nbytes
         entry.generation = generation
-        # 失效的 revision 清掉
-        for rev, gen in list(entry.revisions.items()):
-            if gen > generation:
-                entry.revisions.pop(rev, None)
+        # 失效的 revision 清掉。全局 _revisions 里那一份也必须同时删：不删的话
+        # 反复分支会让它单向长大，并且让已逐出的 entry 被一条死键吊住不能回收。
+        dropped = {
+            rev for rev, gen in entry.revisions.items() if gen > generation
+        }
+        for rev in dropped:
+            entry.revisions.pop(rev, None)
+        entry.changed_blocks = _recompute_changed_blocks(entry)
+        with self._lock:
+            self._forget_revisions_locked(dropped)
         return True
 
     # ------------------------------------------------------------------
@@ -429,6 +506,7 @@ class RevisionCache:
             return None
 
         base_bytes = int(image.nbytes)
+        _validate_frame(image, "frame")
         single_entry = False
         if base_bytes > self.max_bytes:
             self.stats["rejected_no_cache"] += 1
@@ -449,18 +527,25 @@ class RevisionCache:
         else:
             self.stats["admitted_history"] += 1
 
+        # 必须拷贝：`np.ascontiguousarray` 对已经连续的输入原样返回，canonical 会
+        # 和调用方的帧（通常是解码出来的临时数组）共享内存，任何后续原地写入
+        # 都会静默改掉已建立的 revision。
+        image = np.array(image, dtype=np.uint8, copy=True, order="C")
         changed = np.zeros(
             ((int(image.shape[0]) + 7) // 8, (int(image.shape[1]) + 7) // 8),
             dtype=bool,
         )
         entry = _Entry(
-            image=np.ascontiguousarray(image),
-            alpha=alpha,
+            image=image,
+            # alpha 也是 canonical 的一部分：同样拷贝，否则调用方（解码路径里
+            # 它是 RGBA 临时数组的一个视图）事后改写会直接改掉已建立的 revision。
+            alpha=None if alpha is None else np.array(alpha, copy=True),
             ext=ext,
             infos=dict(infos or {}),
             source_sampling=source_sampling,
             source_bytes=source_bytes,
             changed_blocks=changed,
+            base_blocks=changed.copy(),
             single_entry=single_entry,
         )
         rev = secrets.token_hex(8)
@@ -477,21 +562,24 @@ class RevisionCache:
             self._entries[key] = entry
             self._revisions[rev] = entry
             if seed_hash:
-                self._aliases[seed_hash] = (entry, 0)
+                self._aliases[seed_hash] = rev
             self._bytes += entry.nbytes
             self._ever_created += 1
         return entry
 
     def alias(self, digest: str, revision: str) -> None:
-        """把“响应字节的 sha256”映射到 revision（无前端改动也能命中）。"""
+        """把“响应字节的 sha256”映射到 revision（无前端改动也能命中）。
+
+        别名只存 revision token，不存 (entry, generation)：失效判定完全交给
+        revision 表，回退/裁剪逐出一走，别名自动 miss。
+        """
         with self._lock:
             entry = self._revisions.get(revision)
             if entry is None or not digest:
                 return
-            gen = entry.revisions.get(revision)
-            if gen is None:
+            if entry.revisions.get(revision) is None:
                 return
-            self._aliases[digest] = (entry, gen)
+            self._aliases[digest] = revision
             self._aliases.move_to_end(digest)
             # 旧别名大量堆积时清掉最老的，保持 LRU 结构有界
             while len(self._aliases) > 4096:
@@ -499,7 +587,13 @@ class RevisionCache:
                 if old in self._evicted_hashes:
                     self._evicted_hashes.pop(old, None)
 
-    def _new_step(self, generation: int, box: Box, patch: np.ndarray) -> _Step:
+    def _new_step(
+        self,
+        generation: int,
+        box: Box,
+        patch: np.ndarray,
+        blocks: Optional[np.ndarray] = None,
+    ) -> _Step:
         if self.delta_compress:
             assert _zstd is not None
             return _Step(
@@ -508,8 +602,9 @@ class RevisionCache:
                 compressed=_zstd.compress(patch.tobytes(), 3),
                 shape=patch.shape,
                 dtype=patch.dtype.str,
+                blocks=blocks,
             )
-        return _Step(generation=generation, box=box, before=patch)
+        return _Step(generation=generation, box=box, before=patch, blocks=blocks)
 
     def _commit(
         self,
@@ -519,17 +614,56 @@ class RevisionCache:
         alpha: Optional[np.ndarray] = None,
         region: Optional[Box] = None,
     ) -> Optional[str]:
+        rev, _box = self._commit_with_box(
+            entry, result_rgb, alpha=alpha, region=region
+        )
+        return rev
+
+    def _forget_revisions_locked(self, removed: set) -> None:
+        """把已失效的 revision 从全局表与别名表里一并清掉（调用方持 self._lock）。
+
+        只清 `removed` 里的键，不扫全表：别名指向的 revision 一旦消失，下一次
+        `begin_by_hash` 自然 miss，这里同步清理只是防止两张表单向长大。
+        """
+        if not removed:
+            return
+        for rev in removed:
+            self._revisions.pop(rev, None)
+        if any(rev in removed for rev in self._aliases.values()):
+            for digest, rev in list(self._aliases.items()):
+                if rev in removed:
+                    self._aliases.pop(digest, None)
+
+    def _commit_with_box(
+        self,
+        entry: _Entry,
+        result_rgb: np.ndarray,
+        *,
+        alpha: Optional[np.ndarray] = None,
+        region: Optional[Box] = None,
+    ) -> Tuple[Optional[str], Optional[Box]]:
+        """同 ``_commit``，另回传本轮真正改写的矩形（供显示预览只编这一块）。
+
+        回传的 box 只在“画布尺寸不变且确有像素变化”时非 None：outpainting
+        换画布必须回全帧，无变化则没有可回的补丁。
+        """
+        _validate_frame(result_rgb, "commit result")
+        box: Optional[Box] = None
+        removed_revisions: set = set()
         with entry.lock:
             old_cost = entry.nbytes
             if result_rgb.shape[:2] != entry.image.shape[:2]:
                 # 裁剪/扩展（outpainting）改变了画布：整帧成为新 keyframe。
-                entry.image = np.ascontiguousarray(result_rgb)
+                # 必须拷贝：调用方的帧通常是临时数组，共享内存会让后续写入
+                # 静默改掉已建立的 revision。
+                entry.image = np.array(result_rgb, dtype=np.uint8, copy=True, order="C")
                 # 旧 alpha 与新画布不同尺寸，绝不能 resize；调用方按 extender
                 # 几何重建后传进来，重建不了就是 None（导出保持不透明）。
-                entry.alpha = alpha
+                entry.alpha = None if alpha is None else np.array(alpha, copy=True)
                 entry.steps.clear()
                 entry.generation += 1
                 entry.floor = entry.generation
+                removed_revisions = set(entry.revisions)
                 entry.revisions.clear()
                 entry.changed_blocks = np.ones(
                     (
@@ -538,6 +672,7 @@ class RevisionCache:
                     ),
                     dtype=bool,
                 )
+                entry.base_blocks = entry.changed_blocks.copy()
             else:
                 diff = _diff_hinted(entry.image, result_rgb, region)
                 box = _bbox_of_diff(diff) if diff.any() else None
@@ -545,33 +680,50 @@ class RevisionCache:
                     # 空掩膜 / 无变化：不新增 generation，直接复用当前 revision
                     for rev, gen in entry.revisions.items():
                         if gen == entry.generation:
-                            return rev
-                    return None
+                            return rev, None
+                    return None, None
+                blocks = _changed_block_mask(diff)
                 x1, y1, x2, y2 = box
                 entry.steps.append(
                     self._new_step(
                         generation=entry.generation + 1,
                         box=box,
                         patch=entry.image[y1:y2, x1:x2].copy(),
+                        blocks=blocks,
                     )
                 )
                 entry.image[y1:y2, x1:x2] = result_rgb[y1:y2, x1:x2]
                 entry.generation += 1
-                entry.changed_blocks |= _changed_block_mask(diff)
+                entry.changed_blocks |= blocks
 
             if entry.single_entry:
-                # 单条目模式：只保留最新 canonical，撤销历史不保留。
+                # 单条目模式：只保留最新 canonical，撤销历史不保留。撤销历史没了
+                # 就等于“改过”已经永久落进 canon，把它烘进 base_blocks。
                 entry.steps.clear()
                 entry.floor = entry.generation
+                entry.base_blocks = entry.changed_blocks.copy()
+                removed_revisions = set(entry.revisions)
                 entry.revisions.clear()
             elif len(entry.steps) > KEYFRAME_INTERVAL:
                 drop = len(entry.steps) - KEYFRAME_INTERVAL
                 for _ in range(drop):
-                    entry.steps.pop(0)
+                    step = entry.steps.pop(0)
+                    # 丢弃的补丁不能再回退，它盖过的块必须烘进基线，否则
+                    # 裁掉历史后 DCT 导出会把这些已落地的改动当成“没改过”。
+                    if step.blocks is not None:
+                        entry.base_blocks = (
+                            step.blocks.copy()
+                            if entry.base_blocks is None
+                            else entry.base_blocks | step.blocks
+                        )
                 entry.floor = entry.generation - len(entry.steps)
-                for rev, gen in list(entry.revisions.items()):
-                    if gen < entry.floor:
-                        entry.revisions.pop(rev, None)
+                removed_revisions = {
+                    rev
+                    for rev, gen in entry.revisions.items()
+                    if gen < entry.floor
+                }
+                for rev in removed_revisions:
+                    entry.revisions.pop(rev, None)
 
             rev = secrets.token_hex(8)
             entry.revisions[rev] = entry.generation
@@ -582,10 +734,11 @@ class RevisionCache:
             # 互斥。锁序始终是 entry.lock → self._lock（反向没有获取点）。
             with self._lock:
                 self._bytes += entry.nbytes - old_cost
+                self._forget_revisions_locked(removed_revisions)
                 self._revisions[rev] = entry
                 self._entries.move_to_end(str(id(entry)))
                 self._trim_locked(exclude=entry)
-        return rev
+        return rev, box
 
     # ------------------------------------------------------------------
     # 导出视图
@@ -615,9 +768,16 @@ class RevisionCache:
             # 先复制当前 canonical，再在副本上按相反顺序贴回 before。
             # 这样旧 revision 的导出不会把缓存原地改回过去。
             image = entry.image.copy()
+            blocks = (
+                np.zeros_like(entry.changed_blocks)
+                if entry.base_blocks is None
+                else entry.base_blocks.copy()
+            )
             for step in reversed(entry.steps):
                 if step.generation <= gen:
-                    break
+                    if step.blocks is not None:
+                        blocks |= step.blocks
+                    continue
                 x1, y1, x2, y2 = step.box
                 image[y1:y2, x1:x2] = step.materialize()
             return (
@@ -627,7 +787,10 @@ class RevisionCache:
                 dict(entry.infos),
                 entry.source_sampling,
                 entry.source_bytes,
-                entry.changed_blocks.copy(),
+                # 旧 revision 导出时只能报它自己那一代改过的块：拿当前位图
+                # 会把后续轮次的块也标成“改过”，同一 revision 两次导出的
+                # 字节就会不一样。
+                blocks,
             )
         finally:
             entry.lock.release()
@@ -650,8 +813,8 @@ class RevisionCache:
                 for rev in list(entry.revisions):
                     self._revisions.pop(rev, None)
                     self._remember_evicted(rev)
-                for digest, (owner, _gen) in list(self._aliases.items()):
-                    if owner is entry:
+                for digest, rev in list(self._aliases.items()):
+                    if rev not in self._revisions:
                         self._aliases.pop(digest, None)
                         self._remember_evicted(digest)
                 self.stats["evictions"] += 1
@@ -679,8 +842,8 @@ class RevisionCache:
                 for rev in list(entry.revisions):
                     self._revisions.pop(rev, None)
                     self._remember_evicted(rev)
-                for digest, (owner, _gen) in list(self._aliases.items()):
-                    if owner is entry:
+                for digest, rev in list(self._aliases.items()):
+                    if rev not in self._revisions:
                         self._aliases.pop(digest, None)
                         self._remember_evicted(digest)
                 self.stats["evictions"] += 1
@@ -695,11 +858,23 @@ class RevisionCache:
                 # 唯一剩余条目就是当前条目：收缩历史以腾空间
                 if exclude is not None and exclude.steps:
                     step = exclude.steps.pop(0)
+                    # 丢弃的补丁不能再回退，它盖过的块必须烘进基线（同 _commit）
+                    if step.blocks is not None:
+                        exclude.base_blocks = (
+                            step.blocks.copy()
+                            if exclude.base_blocks is None
+                            else exclude.base_blocks | step.blocks
+                        )
                     self._bytes -= step.nbytes
                     exclude.floor += 1
-                    for rev, gen in list(exclude.revisions.items()):
-                        if gen < exclude.floor:
-                            exclude.revisions.pop(rev, None)
+                    dropped = {
+                        rev
+                        for rev, gen in exclude.revisions.items()
+                        if gen < exclude.floor
+                    }
+                    for rev in dropped:
+                        exclude.revisions.pop(rev, None)
+                    self._forget_revisions_locked(dropped)
                     continue
                 break
 

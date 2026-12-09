@@ -137,6 +137,21 @@ def _png(width: int, height: int) -> bytes:
     return buf.getvalue()
 
 
+def _jpeg(width: int, height: int) -> bytes:
+    arr = np.full((height, width, 3), 120, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="JPEG", quality=95)
+    return buf.getvalue()
+
+
+def _rgba_png(width: int, height: int, alpha: int) -> bytes:
+    arr = np.full((height, width, 4), 120, dtype=np.uint8)
+    arr[:, :, 3] = alpha
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _inpaint(client: TestClient, body: dict) -> Any:
     """`/inpaint` 是 multipart：body 里的 `image` 是原始字节，走文件部件。"""
     fields = dict(body)
@@ -275,6 +290,104 @@ def test_inpaint_large_image_returns_display_preview(tmp_path: Path) -> None:
     assert resp.headers["X-Image-Preview"] == "1"
     image = _decode(resp.content)
     assert image.size[0] * image.size[1] <= PREVIEW_MAX_PIXELS
+
+
+def test_inpaint_mid_size_jpeg_source_returns_display_preview(
+    tmp_path: Path,
+) -> None:
+    """JPEG 源同样走全分辨率显示预览，并标记为预览。
+
+    旧实现只在 `ext == "png"` 时走预览分支：JPEG 源虽按 quality 重编码（默认
+    95）却不带 `X-Image-Preview`，前端在 410 回退时会把这份有损字节当源图重传，
+    每轮静默掉一次质。
+    """
+    _, client = _client(tmp_path)
+    resp = _inpaint(
+        client,
+        {
+            "image": _jpeg(1024, 1024),
+            "mask_strokes": [],
+            "hd_strategy": "Original",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("image/jpeg")
+    assert resp.headers["X-Image-Preview"] == "1"
+    assert resp.headers["X-Revision"]
+    assert _decode(resp.content).size == (1024, 1024)
+
+
+def test_inpaint_small_jpeg_source_is_marked_preview(tmp_path: Path) -> None:
+    """0.5Mi 以下不升成全分辨率预览，但 JPEG 源的有损字节仍要标记。"""
+    _, client = _client(tmp_path)
+    resp = _inpaint(
+        client,
+        {
+            "image": _jpeg(256, 256),
+            "mask_strokes": [],
+            "hd_strategy": "Original",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("image/jpeg")
+    assert resp.headers["X-Image-Preview"] == "1"
+
+
+def test_inpaint_opaque_rgba_source_returns_display_preview(
+    tmp_path: Path,
+) -> None:
+    """alpha 全 255 的源按不透明处理：不再付 RGBA PNG 的编码成本。
+
+    12MP 实测 1051ms/16.76MB → 217ms/1.61MB，像素由 revision 保留。
+    """
+    _, client = _client(tmp_path)
+    resp = _inpaint(
+        client,
+        {
+            "image": _rgba_png(1024, 1024, 255),
+            "mask_strokes": [],
+            "hd_strategy": "Original",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("image/jpeg")
+    assert resp.headers["X-Image-Preview"] == "1"
+
+
+def test_inpaint_translucent_source_keeps_alpha_wire_format(
+    tmp_path: Path,
+) -> None:
+    """真正透明的源保持源格式（PNG + alpha）：JPEG 会把透明区垫成白底。"""
+    _, client = _client(tmp_path)
+    resp = _inpaint(
+        client,
+        {
+            "image": _rgba_png(1024, 1024, 128),
+            "mask_strokes": [],
+            "hd_strategy": "Original",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("image/png")
+    # 无损字节可以当下一轮输入，不该被标成预览
+    assert "X-Image-Preview" not in resp.headers
+    assert _decode(resp.content).mode == "RGBA"
+
+
+def test_inpaint_without_revision_never_marks_preview(tmp_path: Path) -> None:
+    """缓存关闭时响应字节是客户端唯一副本，标成预览会让导出直接报错。"""
+    _, client = _client(tmp_path, revision_cache_mb=0)
+    resp = _inpaint(
+        client,
+        {
+            "image": _jpeg(256, 256),
+            "mask_strokes": [],
+            "hd_strategy": "Original",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert "X-Revision" not in resp.headers
+    assert "X-Image-Preview" not in resp.headers
 
 
 def test_inpaint_without_mask_or_strokes_is_rejected(tmp_path: Path) -> None:

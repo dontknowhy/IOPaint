@@ -53,3 +53,9 @@
   never from a single uniform scale: when the bitmap size rounds up but the drawn rect stays `width*scale`, the last row
   ends up ~55% covered and Firefox/WebKit paint it semi-transparent (alpha 142/128), which reads as a 1–2px transparent
   gradient strip along the image edge once CSS scales it back up.
+- Delta preview compositing: when `/inpaint` answers with `X-Image-Patch: x,y,w,h` (`lib/api.ts:headerPatch`), the body
+  is only that rectangle, and `states.ts:runInpainting` calls `compositeImagePatch` (`lib/utils.ts`) instead of
+  `createDisplayImage`: draw the base frame, then the patch at its canonical coordinates. The result is still a
+  full-size `DisplayImage` per round, so undo/redo, `capRenderHistory` and `releaseDisplayImage` need no change. It
+  throws rather than drawing a misaligned frame when the base bitmap is not 1:1 with the logical size or the rect is out
+  of bounds — the server only sends a patch under those preconditions, so a mismatch means client state drifted.

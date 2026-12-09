@@ -314,7 +314,9 @@ class ModelManager:
         tried: List = []
         while True:
             try:
-                return self.model(image, mask, config).astype(np.uint8)
+                # copy=False：模型已返回 uint8 时不要白拷整张图（12MP 6.3ms）；
+                # dtype 不同时 astype 仍会新建数组并按同样规则量化。
+                return self.model(image, mask, config).astype(np.uint8, copy=False)
             except Exception as e:
                 if (
                     device_str(self.device).split(":")[0] != "cuda"

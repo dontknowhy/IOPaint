@@ -21,7 +21,7 @@ class OpenCV2(InpaintModel):
         return: BGR IMAGE
         """
         cur_res = cv2.inpaint(
-            image[:, :, ::-1],
+            cv2.cvtColor(image, cv2.COLOR_RGB2BGR),
             mask,
             inpaintRadius=config.cv2_radius,
             flags=flag_map[config.cv2_flag],
