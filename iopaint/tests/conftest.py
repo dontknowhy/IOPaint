@@ -38,8 +38,15 @@ def _launch_iopaint(
     """Start `iopaint start --model cv2` on `port` and wait until it answers.
 
     Returns the process and its base URL; the caller owns the teardown (see `_stop`).
+
+    stdout/stderr go to files, not pipes: nobody drains a PIPE here, so once the
+    server wrote ~64 KiB of logs it blocked on write and every later request hung
+    (surfaced as `Page.goto: Timeout 30000ms exceeded`). The paths are kept so a
+    startup failure can still show the server's own output.
     """
     output_dir = tmp_path_factory.mktemp("output")
+    log_dir = tmp_path_factory.mktemp("log")
+    log_path = log_dir / "iopaint.log"
     cmd = [
         sys.executable, "-m", "iopaint",
         "start",
@@ -49,11 +56,14 @@ def _launch_iopaint(
         "--output-dir", str(output_dir),
         *(extra_args or []),
     ]
+    log_file = log_path.open("wb")
     proc = subprocess.Popen(
         cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
     )
+    # 子进程持有自己的 fd，父进程这个句柄可以立即关掉
+    log_file.close()
 
     # Wait until the server is accepting connections (max 30s).
     # 只要拿到 HTTP 响应就算起来了：前端没 build 时 `/` 会回 503（见 api.py 的
@@ -73,10 +83,10 @@ def _launch_iopaint(
             time.sleep(0.3)
     else:
         proc.kill()
-        stdout, stderr = proc.communicate(timeout=5)
+        proc.wait(timeout=5)
         pytest.fail(
-            f"Server did not start within 30s.\nstdout:\n{stdout.decode()}\n"
-            f"stderr:\n{stderr.decode()}"
+            f"Server did not start within 30s.\n"
+            f"log ({log_path}):\n{log_path.read_text(errors='replace')}"
         )
     return proc, base_url
 
