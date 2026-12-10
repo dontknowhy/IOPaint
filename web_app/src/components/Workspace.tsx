@@ -1,5 +1,4 @@
 import { lazy, Suspense, useEffect } from "react"
-import Editor from "./Editor"
 import { currentModel } from "@/lib/api"
 import { useStore } from "@/lib/states"
 import ImageSize from "./ImageSize"
@@ -10,6 +9,9 @@ import SidePanel from "./SidePanel"
 // 进度条要连 socket.io（engine.io + parser 加起来上百 KB），但它只在真正开始
 // 出图后才用得上 —— 按需加载，首屏不必先背这段。
 const DiffusionProgress = lazy(() => import("./DiffusionProgress"))
+// 编辑器（react-zoom-pan-pinch + Cropper + Extender）只在选完图后才有意义，
+// 首屏把它整块留在第一个 chunk 里等于白下几百 KB。
+const Editor = lazy(() => import("./Editor"))
 
 const Workspace = () => {
   const [file, updateSettings] = useStore((state) => [
@@ -36,7 +38,13 @@ const Workspace = () => {
         <DiffusionProgress />
       </Suspense>
       <SidePanel />
-      {file ? <Editor file={file} /> : <></>}
+      {file ? (
+        <Suspense fallback={null}>
+          <Editor file={file} />
+        </Suspense>
+      ) : (
+        <></>
+      )}
     </>
   )
 }

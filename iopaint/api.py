@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from typing import (
     Union,
 )
 
+import anyio
 import cv2
 import numpy as np
 import socketio
@@ -52,6 +54,8 @@ from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.types import Scope
 from loguru import logger
 from pydantic import ValidationError
 from socketio import AsyncServer
@@ -325,11 +329,31 @@ class WebAppStaticFiles(StaticFiles):
     让 `iopaint start` 和测试不再依赖 `npm run build`。但 Starlette 每次请求都会跑
     check_config()，目录缺失时直接抛 RuntimeError（表现成 500 栈），所以覆盖成：目录不在
     就回一句可操作的 503，目录在了（哪怕是服务启动之后才 build 的）就正常发静态文件。
+
+    另外补两件 Starlette 静态服务默认不做的事（首屏就靠这两个）：
+
+    * gzip：首屏最大的资产是 565KB 的 `index-*.js`，gzip 后 187KB，不压等于让用户
+      多下 3 倍字节。压缩结果按 (路径, mtime, size) 缓存，rebuild 后 mtime 变了自然
+      失效；只有第一次请求付压缩成本（level 6 实测 18ms/565KB）。
+    * Cache-Control：vite 的产物文件名带 content hash（`assets/index-CpQVOLFZ.js`），
+      同一 URL 的内容永远不变 → `immutable` 一年，二次打开直接吃本地缓存；
+      `index.html` 没有 hash，必须 `no-cache` 每次回源校验，否则 rebuild 之后
+      浏览器还拿旧页面去引已经不存在的旧 chunk（白屏）。
     """
+
+    ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
+    ENTRY_CACHE_CONTROL = "no-cache"
+
+    GZIP_MIN_BYTES = 1024
+    GZIP_COMPRESS_LEVEL = 6
+    GZIP_SUFFIXES = (".js", ".mjs", ".css", ".html", ".json", ".svg", ".map", ".txt")
+    # 一个进程只会发十来份产物，缓存超限直接清空，不值得写 LRU。
+    GZIP_CACHE_LIMIT = 64
 
     def __init__(self, *args, **kwargs):
         kwargs["check_dir"] = False
         super().__init__(*args, **kwargs)
+        self._gzip_cache: Dict[Tuple[str, int, int], bytes] = {}
 
     async def check_config(self):
         return None
@@ -340,6 +364,71 @@ class WebAppStaticFiles(StaticFiles):
             await response(scope, receive, send)
             return
         await super().__call__(scope, receive, send)
+
+    def _gzipped(
+        self, path: Path, stat_result: os.stat_result, scope: Scope
+    ) -> Optional[bytes]:
+        """返回 gzip 后的响应体；不该压/压不了时返回 None。"""
+        if scope.get("method") != "GET":  # HEAD 不发 body
+            return None
+        if path.suffix.lower() not in self.GZIP_SUFFIXES:
+            return None
+        if stat_result.st_size < self.GZIP_MIN_BYTES:
+            return None
+        headers = Headers(scope=scope)
+        if "gzip" not in headers.get("accept-encoding", "").lower():
+            return None
+        key = (str(path), stat_result.st_mtime_ns, stat_result.st_size)
+        cached = self._gzip_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            compressed = gzip.compress(
+                path.read_bytes(), compresslevel=self.GZIP_COMPRESS_LEVEL
+            )
+        except OSError:
+            return None
+        if len(self._gzip_cache) >= self.GZIP_CACHE_LIMIT:
+            self._gzip_cache.clear()
+        self._gzip_cache[key] = compressed
+        return compressed
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        # 按请求路径判，不按响应类型：304（NotModifiedResponse）同样要拿到 immutable，
+        # 否则同一份 assets 的命中缓存响应会退化成 no-cache。
+        is_asset = path.startswith("assets/")
+        cache_control = self.ASSET_CACHE_CONTROL if is_asset else self.ENTRY_CACHE_CONTROL
+        response.headers["Cache-Control"] = cache_control
+        if not is_asset or not isinstance(response, FileResponse):
+            return response
+        if response.status_code != 200 or response.stat_result is None:
+            return response
+        # Range 请求（206/分段）让 Starlette 原样处理：把整份文件换成压缩后的
+        # 单块响应会把 Range 语义改掉，而 JS/CSS 本来也不会走 Range。
+        if Headers(scope=scope).get("range"):
+            return response
+        body = await anyio.to_thread.run_sync(
+            self._gzipped, Path(response.path), response.stat_result, scope
+        )
+        if body is None:
+            # 同一 URL 对支持/不支持 gzip 的客户端会给出不同字节，告诉缓存层分开存
+            response.headers["Vary"] = "Accept-Encoding"
+            return response
+        # 不带 ETag/Last-Modified：Starlette 的 304 判定发生在压缩之前、比的是未压缩
+        # 文件的 etag，带上压缩后的 etag 会让条件请求永远不命中。而 gzip 的对象都是
+        # assets/ 下 content-hash 命名 + immutable 一年的产物，本来不会重新校验；
+        # 唯一没有 hash 的 index.html 只有 453 字节，低于阈值，永远走未压缩 + 304。
+        return Response(
+            content=body,
+            status_code=200,
+            media_type=response.media_type,
+            headers={
+                "Cache-Control": cache_control,
+                "Content-Encoding": "gzip",
+                "Vary": "Accept-Encoding",
+            },
+        )
 
 
 def api_middleware(app: FastAPI):

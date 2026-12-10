@@ -32,6 +32,24 @@ preview. Trigger: touching `iopaint/api.py`, `iopaint/model/`, `iopaint/revision
 unconditional: `WebAppStaticFiles` answers `/` with 503 + build instructions when that dir is missing, so the backend
 **still starts** and every `/api/v1/*` route works normally.
 
+`WebAppStaticFiles` also owns the two headers the first paint depends on, both of which Starlette's `StaticFiles` leaves
+out:
+
+- **gzip** for `assets/*` (js/mjs/css/html/json/svg/map/txt above 1 KiB): the entry chunk is ~565 KB raw / ~187 KB
+  gzipped, so an uncompressed mount triples the bytes the browser must fetch. The compressed bytes are cached in-process
+  keyed by `(path, mtime_ns, size)` — a rebuild busts the entry by itself and compression is paid once per file
+  (`level=6`, ~18 ms for the 565 KB chunk). The compressed response is a plain `Response` without `ETag`/`Last-Modified`:
+  Starlette's 304 check runs *before* compression against the uncompressed entity tag, so echoing that tag on gzip bytes
+  would make every conditional request miss. Only non-hashed files are small enough to skip compression, so nothing
+  needs the validator.
+- **`Cache-Control`**: `assets/*` (vite content-hash names, so the URL's bytes never change) gets
+  `public, max-age=31536000, immutable`; everything else, `index.html` included, gets `no-cache`. The entry HTML must be
+  revalidated or a rebuild leaves the browser loading chunks that no longer exist. The header is chosen by *request
+  path* (not by response type) so 304 `NotModifiedResponse`s keep `immutable` too, and `Vary: Accept-Encoding` is set on
+  both encodings.
+
+`Range` requests skip the gzip path (the whole file would stop being a byte range) — js/css never use ranges anyway.
+
 ## Models and inference
 
 - Model registry: `iopaint/model/__init__.py` holds `_MODEL_MODULES` (name → submodule, class, `is_erase_model`) and

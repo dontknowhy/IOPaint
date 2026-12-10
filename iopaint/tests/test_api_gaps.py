@@ -99,6 +99,95 @@ class TestWebAppStaticFiles:
         assert resp.status_code == 200
         assert "console.log" in resp.text
 
+    # 首屏两个关键头：gzip 让最大的 chunk 从 565KB 降到 187KB；Cache-Control
+    # 让二次打开只回源一个 index.html（assets/* 是 content-hash 命名，内容永不变）。
+    @staticmethod
+    def _static_app(root: Path) -> Any:
+        app = FastAPI()
+        app.mount(
+            "/", WebAppStaticFiles(directory=root / "web_app", html=True), name="assets"
+        )
+        return TestClient(app)
+
+    @staticmethod
+    def _built_dir(tmp_path: Path) -> Path:
+        """最小 vite 产物：根下 index.html，assets/ 下带 hash 的、可压缩的大 chunk。"""
+        root = tmp_path / "web_app"
+        (root / "assets").mkdir(parents=True)
+        (root / "index.html").write_text("<div id=root></div>")
+        # 超过 GZIP_MIN_BYTES 才压；正文要可压缩才能看出体积差
+        (root / "assets" / "index-abc.js").write_text("const a=1;\n" * 2000)
+        return root
+
+    def test_asset_is_gzipped_for_gzip_clients(self, tmp_path: Path) -> None:
+        self._built_dir(tmp_path)
+        client = self._static_app(tmp_path)
+        raw = client.get("/assets/index-abc.js", headers={"accept-encoding": "identity"})
+        assert "content-encoding" not in raw.headers
+        gz = client.get("/assets/index-abc.js", headers={"accept-encoding": "gzip"})
+        assert gz.headers["content-encoding"] == "gzip"
+        assert gz.headers["vary"] == "Accept-Encoding"
+        # TestClient 自动解压，所以比的是解压后的内容与声明长度
+        assert gz.content == raw.content
+        assert int(gz.headers["content-length"]) < len(raw.content)
+
+    def test_small_or_non_compressible_files_stay_identity(self, tmp_path: Path) -> None:
+        root = self._built_dir(tmp_path)
+        (root / "favicon.ico").write_bytes(b"\x00" * 4096)
+        client = self._static_app(tmp_path)
+        # 后缀不在白名单（图标本来就是二进制格式，再压是白花 CPU）
+        resp = client.get("/favicon.ico", headers={"accept-encoding": "gzip"})
+        assert "content-encoding" not in resp.headers
+        # index.html 只 18 字节，低于阈值
+        html = client.get("/", headers={"accept-encoding": "gzip"})
+        assert "content-encoding" not in html.headers
+
+    def test_gzip_cache_follows_the_file(self, tmp_path: Path) -> None:
+        """缓存键含 mtime：rebuild 后同一文件名也要拿到新字节。"""
+        root = self._built_dir(tmp_path)
+        client = self._static_app(tmp_path)
+        target = root / "assets" / "index-abc.js"
+        client.get("/assets/index-abc.js", headers={"accept-encoding": "gzip"})
+        target.write_text("const b=2;\n" * 2000)
+        resp = client.get("/assets/index-abc.js", headers={"accept-encoding": "gzip"})
+        assert resp.headers["content-encoding"] == "gzip"
+        assert resp.content == ("const b=2;\n" * 2000).encode()
+
+    def test_head_request_gets_no_compressed_body(self, tmp_path: Path) -> None:
+        self._built_dir(tmp_path)
+        client = self._static_app(tmp_path)
+        resp = client.head("/assets/index-abc.js", headers={"accept-encoding": "gzip"})
+        assert resp.status_code == 200
+        assert resp.content == b""
+
+    def test_hashed_assets_are_immutable_but_entry_html_is_not(
+        self, tmp_path: Path
+    ) -> None:
+        self._built_dir(tmp_path)
+        client = self._static_app(tmp_path)
+        asset = client.get("/assets/index-abc.js")
+        assert asset.headers["cache-control"] == "public, max-age=31536000, immutable"
+        # index.html 必须每次回源校验：否则 rebuild 后浏览器拿旧页面引已删除的 chunk
+        entry = client.get("/")
+        assert entry.headers["cache-control"] == "no-cache"
+
+    def test_conditional_asset_request_keeps_immutable_304(
+        self, tmp_path: Path
+    ) -> None:
+        """304（没有 FileResponse body）同样按路径给 immutable，不能退化成 no-cache。"""
+        self._built_dir(tmp_path)
+        client = self._static_app(tmp_path)
+        # 带 gzip 的 200 响应不带 ETag（见 get_response 注释），取原始 ETag 用 identity
+        etag = client.get(
+            "/assets/index-abc.js", headers={"accept-encoding": "identity"}
+        ).headers["etag"]
+        resp = client.get(
+            "/assets/index-abc.js",
+            headers={"if-none-match": etag, "accept-encoding": "gzip"},
+        )
+        assert resp.status_code == 304
+        assert resp.headers["cache-control"] == "public, max-age=31536000, immutable"
+
 
 # ---------------------------------------------------------------------------
 # 异常中间件：WEBUI_RICH_EXCEPTIONS 打开时走 rich 打印分支，响应不变
