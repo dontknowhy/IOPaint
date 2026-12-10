@@ -56,6 +56,21 @@ def _strokes_from(payload: dict) -> list:
     raw = payload.get("mask_strokes")
     return json.loads(raw) if raw else []
 
+
+def _parse_filename(request: Any) -> str:
+    """multipart 请求里文件部件的 filename（服务端按它落地，扩展名就在里面）。"""
+    msg = BytesParser(policy=policy.HTTP).parsebytes(
+        b"Content-Type: "
+        + request.headers["content-type"].encode()
+        + b"\r\n\r\n"
+        + (request.post_data_buffer or b"")
+    )
+    for part in msg.iter_parts():
+        name = part.get_filename()
+        if name is not None:
+            return name
+    return ""
+
 pytestmark = pytest.mark.skipif(
     not WEB_APP_DIR.is_dir(),
     reason=f"前端没构建（{WEB_APP_DIR} 不存在），先 npm run build 并拷进 iopaint/web_app",
@@ -1623,4 +1638,1572 @@ class TestTouchToolbarLongPress:
         client.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
         expect(original).to_have_count(0, timeout=3000)
         client.detach()
+        ctx.close()
+
+
+# ── 第五轮：拖拽/粘贴上传、插件菜单、交互分割、手动 Run 按钮 ──────────
+
+def _png_b64(size: tuple[int, int] = (256, 256), color: tuple = (30, 90, 200)) -> str:
+    """生成一张 PNG 的 base64：拖拽/粘贴/插件响应要用真实图片字节。"""
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _dispatch_drop(page_obj: Any, files: list[dict]) -> None:
+    """在 window 上派发一次真实 DragEvent（带 DataTransfer 和文件）。
+
+    files 每项 {name, type, b64}。App 的 drop 监听挂在 window 上，读的是
+    event.dataTransfer.files —— 合成 DragEvent 的 dataTransfer 在 Chromium 里
+    是 init 里的合法字段，所以走的是和真实拖拽完全相同的代码路径。
+    """
+    page_obj.evaluate(
+        """(files) => {
+            const dt = new DataTransfer();
+            for (const f of files) {
+                const bytes = Uint8Array.from(atob(f.b64), (c) => c.charCodeAt(0));
+                dt.items.add(new File([bytes], f.name, { type: f.type }));
+            }
+            window.dispatchEvent(new DragEvent("dragenter", {
+                bubbles: true, cancelable: true, dataTransfer: dt,
+            }));
+            window.dispatchEvent(new DragEvent("drop", {
+                bubbles: true, cancelable: true, dataTransfer: dt,
+            }));
+        }""",
+        files,
+    )
+
+
+def _dispatch_paste(page_obj: Any, items: list[dict]) -> None:
+    """在 window 上派发一次 paste 事件，clipboardData 挂在 DataTransfer 上。
+
+    clipboardData 是只读属性，Chromium 的 ClipboardEventInit 不接受它，
+    所以构造后 defineProperty 覆盖；App 只读 items / getAsFile。
+    """
+    page_obj.evaluate(
+        """(items) => {
+            const dt = new DataTransfer();
+            for (const it of items) {
+                if (it.b64) {
+                    const bytes = Uint8Array.from(atob(it.b64), (c) => c.charCodeAt(0));
+                    dt.items.add(new File([bytes], it.name, { type: it.type }));
+                } else {
+                    dt.items.add(it.text, "text/plain");
+                }
+            }
+            const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true });
+            Object.defineProperty(ev, "clipboardData", { value: dt });
+            window.dispatchEvent(ev);
+        }""",
+        items,
+    )
+
+
+PLUGIN_INFOS = [
+    {"name": "RemoveBG", "support_gen_image": True, "support_gen_mask": True},
+    {"name": "AnimeSeg", "support_gen_image": True, "support_gen_mask": True},
+    {"name": "RealESRGAN", "support_gen_image": True, "support_gen_mask": False},
+    {"name": "GFPGAN", "support_gen_image": True, "support_gen_mask": False},
+    {"name": "RestoreFormer", "support_gen_image": True, "support_gen_mask": False},
+    {
+        "name": "InteractiveSeg",
+        "support_gen_image": True,
+        "support_gen_mask": True,
+    },
+]
+
+
+def _page_with_plugins(browser_instance: Browser, base_url: str, plugins: list) -> tuple:
+    """开一个把 /server-config 的 plugins 换成指定列表的页面。
+
+    默认 cv2 服务没启用任何插件，Plugins.tsx 在 plugins 为空时直接返回 null，
+    菜单根本不挂载；其余的 serverConfig 字段取真实响应的值，避免连带改坏模型
+    选择/HD 策略等其它 UI。
+    """
+    return _page_with_config(browser_instance, base_url, plugins=plugins)
+
+
+def _page_with_config(
+    browser_instance: Browser,
+    base_url: str,
+    *,
+    plugins: list | None = None,
+    server_overrides: dict | None = None,
+    model: dict | None = None,
+    context_kwargs: dict | None = None,
+) -> tuple:
+    """开页面并按需改写几个后端响应（其余字段保持真实值）。
+
+    - `plugins` / `server_overrides`：改 `/api/v1/server-config`；
+    - `model`：把 GET `/api/v1/model` 换成假的模型描述（模拟需要权重的
+      扩散模型，如让`isSD()` 为真的 cropper/extender 场景）；
+    - `context_kwargs`：透传给 `new_context`（如剪贴板权限、accept_downloads）。
+    """
+    ctx = _new_context(
+        browser_instance, viewport={"width": 1280, "height": 720}, **(context_kwargs or {})
+    )
+    pg = ctx.new_page()
+
+    if plugins is not None or server_overrides:
+        def with_config(route: Any) -> None:
+            data = route.fetch().json()
+            if plugins is not None:
+                data["plugins"] = plugins
+            if server_overrides:
+                data.update(server_overrides)
+            route.fulfill(json=data)
+
+        pg.route("**/server-config", with_config)
+
+    if model is not None:
+        def with_model(route: Any) -> None:
+            if route.request.method == "GET":
+                route.fulfill(json=model)
+            else:
+                route.continue_()
+
+        pg.route("**/api/v1/model", with_model)
+
+    pg.goto(base_url, wait_until="load", timeout=30000)
+    pg.wait_for_timeout(2000)
+    return ctx, pg
+
+
+# ── 第六轮：文件管理器 / 设置面板 / 重跑上一轮掩膜 / 裁剪框 ──────
+
+def _filenames(count: int, prefix: str = "img") -> list:
+    """伪造 /medias 的返回项（FileManager 只用 name/width/height 拼缩略图）。"""
+    return [
+        {
+            "name": f"{prefix}{i:03d}.png",
+            "width": 256,
+            "height": 256,
+            "ctime": 1700000000 + i,
+            "mtime": 1700000000 + i,
+        }
+        for i in range(count)
+    ]
+
+
+def _serve_medias(
+    pg: Any,
+    items_by_tab: dict,
+    thumb_b64: str | None = None,
+    file_b64: str | None = None,
+) -> list:
+    """mock /api/v1/medias*，返回捕获到的查询参数列表。
+
+    `items_by_tab` 的 key 是 tab，value 是 (items, total)；total 走
+    `X-Total-Count`，前端靠它显示总数并判断还要不要拉下一页。
+    缩略图/原图分别回一张真 PNG，PhotoAlbum 才能画出可点的网格。
+    """
+    calls: list = []
+    thumb = thumb_b64 or _png_b64((64, 64), (200, 60, 60))
+    full = file_b64 or _png_b64()
+
+    def medias(route: Any) -> None:
+        url = route.request.url
+        tab = "input"
+        if "tab=" in url:
+            tab = url.split("tab=", 1)[1].split("&")[0]
+        calls.append(url)
+        items, total = items_by_tab.get(tab, ([], 0))
+        offset = 0
+        if "offset=" in url:
+            offset = int(url.split("offset=", 1)[1].split("&")[0])
+        # limit 必须真的生效：全量返回会让 fileList.items.length >= total，
+        # loadMore 的守卫（见 FileManager.loadMore）就把分页停了，测不到第二页。
+        # limit=0 是搜索用的「取全量」约定。
+        limit = 0
+        if "limit=" in url:
+            limit = int(url.split("limit=", 1)[1].split("&")[0])
+        page = items[offset:] if limit == 0 else items[offset : offset + limit]
+        route.fulfill(json=page, headers={"X-Total-Count": str(total)})
+
+    def thumbnail(route: Any) -> None:
+        route.fulfill(
+            status=200,
+            content_type="image/png",
+            body=base64.b64decode(thumb),
+        )
+
+    def media_file(route: Any) -> None:
+        route.fulfill(
+            status=200,
+            content_type="image/png",
+            body=base64.b64decode(full),
+        )
+
+    pg.route("**/api/v1/medias*", medias)
+    pg.route("**/api/v1/media_thumbnail_file*", thumbnail)
+    pg.route("**/api/v1/media_file*", media_file)
+    return calls
+
+
+def _page_with_medias(
+    browser_instance: Browser, base_url: str, items_by_tab: dict
+) -> tuple:
+    """开一个 `/medias` 已被 mock 的页面。
+
+    路由必须在 goto **之前**注册：FileManager 挂在 Header 里，一挂载就发首屏
+    列表请求（useEffect 依赖里没有 open），等页面加载完再 pg.route 就晚了 ——
+    列表已经拿到真实（空）目录，对话框停在 Images (0) 且不会自动重拉。
+    """
+    ctx = _new_context(browser_instance, viewport={"width": 1280, "height": 720})
+    pg = ctx.new_page()
+    calls = _serve_medias(pg, items_by_tab)
+    pg.goto(base_url, wait_until="load", timeout=30000)
+    pg.wait_for_timeout(2000)
+    return ctx, pg, calls
+
+
+def _fm_dialog(pg: Any) -> Locator:
+    """文件管理器对话框。
+
+    不能用 `[role="dialog"]` 或 `get_by_role("dialog")`：SidePanel 的 Radix Sheet
+    也常年挂着一个 role=dialog（无名字），strict mode 会直接报多元素；文件管理器
+    的标题是动态的（Images (N)），只按名字也拿不稳，用搜索框定位。
+    """
+    return pg.locator('[role="dialog"]').filter(
+        has=pg.locator('input[placeholder="Search by file name"]')
+    )
+
+
+def _settings_dialog(pg: Any) -> Locator:
+    """设置对话框（标题固定的 Settings）。同样避开 SidePanel 那个无名的 role=dialog。"""
+    return pg.locator('[role="dialog"]').filter(
+        has=pg.get_by_role("heading", name="Settings")
+    )
+
+
+def _open_file_manager(pg: Any) -> None:
+    """点顶栏的文件夹按钮（lucide folder-closed）打开文件管理器。"""
+    pg.locator("button:has(svg.lucide-folder-closed)").click()
+    expect(pg.get_by_placeholder("Search by file name")).to_be_visible(timeout=5000)
+
+
+class TestFileManager:
+    """文件管理器：列表分页/排序/布局/搜索，以及点图开图、点掩膜并入 extraMasks。
+
+    用的是带 --input 目录的那台服务（否则 Header 根本不挂 FileManager），
+    `/medias` 与缩略图/原图请求全部 mock，目录内容完全由测试控制。
+    """
+
+    def test_lists_files_with_total_count(
+        self, browser_instance: Browser, iopaint_file_manager_server: str
+    ) -> None:
+        ctx, pg, _ = _page_with_medias(
+            browser_instance, iopaint_file_manager_server, {"input": (_filenames(3), 3)}
+        )
+
+        _open_file_manager(pg)
+        expect(pg.get_by_text("Images (3)")).to_be_visible(timeout=5000)
+        expect(_fm_dialog(pg).locator("img")).to_have_count(3, timeout=8000)
+
+    def test_first_request_pages_with_limit_and_default_sort(
+        self, browser_instance: Browser, iopaint_file_manager_server: str
+    ) -> None:
+        # FileManager 一挂载就拉首页（列表 useEffect 不依赖 open），所以这里
+        # 不再需要「打开对话框再看请求」——打开前它已经发过了。
+        ctx, pg, calls = _page_with_medias(
+            browser_instance, iopaint_file_manager_server, {"input": (_filenames(3), 3)}
+        )
+
+        assert calls, "文件管理器挂载时没有请求 /medias"
+        first = calls[0]
+        assert "tab=input" in first, first
+        assert "limit=100" in first, f"一页应当取 100 条：{first}"
+        # 默认按创建时间倒序（states.ts 的 fileManagerState 默认值）
+        assert "sort=ctime" in first and "order=desc" in first, first
+
+    def test_scrolling_to_bottom_loads_the_next_page(
+        self, browser_instance: Browser, iopaint_file_manager_server: str
+    ) -> None:
+        items = _filenames(150)
+        ctx, pg, calls = _page_with_medias(
+            browser_instance, iopaint_file_manager_server, {"input": (items, 150)}
+        )
+
+        _open_file_manager(pg)
+        expect(pg.get_by_text("Images (150)")).to_be_visible(timeout=5000)
+        pg.wait_for_timeout(1500)
+
+        pg.evaluate(
+            """() => {
+                const dialog = [...document.querySelectorAll('[role=dialog]')]
+                    .find((d) => d.querySelector('input[placeholder="Search by file name"]'));
+                const vp = dialog.querySelector(
+                    '[data-radix-scroll-area-viewport]');
+                if (vp) vp.scrollTop = vp.scrollHeight;
+            }"""
+        )
+
+        deadline = time.time() + 8
+        while time.time() < deadline and not any("offset=" in c for c in calls):
+            pg.wait_for_timeout(200)
+
+        assert any("offset=100" in c for c in calls), f"没有拉第二页：{calls}"
+
+    def test_sort_select_refetches_with_new_sort(
+        self, browser_instance: Browser, iopaint_file_manager_server: str
+    ) -> None:
+        ctx, pg, calls = _page_with_medias(
+            browser_instance, iopaint_file_manager_server, {"input": (_filenames(3), 3)}
+        )
+
+        _open_file_manager(pg)
+        pg.wait_for_timeout(1000)
+
+        _fm_dialog(pg).locator("button").filter(has_text="Created time").click()
+        pg.get_by_role("option", name="Name", exact=True).click()
+
+        deadline = time.time() + 5
+        while time.time() < deadline and not any("sort=name" in c for c in calls):
+            pg.wait_for_timeout(100)
+
+        assert any("sort=name" in c for c in calls), f"选 Name 没有重新拉列表：{calls}"
+        # 排序选择会被持久化，刷新后仍然是 Name
+        raw = pg.evaluate("() => localStorage.getItem('ZUSTAND_STATE')")
+        assert json.loads(raw)["state"]["fileManagerState"]["sortBy"] == "name"
+
+    def test_layout_toggle_persists(
+        self, browser_instance: Browser, iopaint_file_manager_server: str
+    ) -> None:
+        ctx, pg, _ = _page_with_medias(
+            browser_instance, iopaint_file_manager_server, {"input": (_filenames(3), 3)}
+        )
+
+        _open_file_manager(pg)
+        # 两个布局按钮里只有非当前布局那个带 opacity-50（见 FileManager.renderTitle）。
+        # 必须限定 radix icon 的 viewBox：排序 Select 的箭头也带 class="... opacity-50"，
+        # 单纯 `svg.opacity-50` 会命中它（实测 2 个）而把这条用例卡在 strict 计数上。
+        inactive = _fm_dialog(pg).locator(
+            'button:has(svg[viewBox="0 0 15 15"][class="opacity-50"])'
+        )
+        expect(inactive).to_have_count(1, timeout=5000)
+        inactive.click()
+
+        raw = pg.evaluate("() => localStorage.getItem('ZUSTAND_STATE')")
+        assert json.loads(raw)["state"]["fileManagerState"]["layout"] == "rows"
+
+    def test_search_filters_the_visible_list(
+        self, browser_instance: Browser, iopaint_file_manager_server: str
+    ) -> None:
+        # 文件名必须彼此差得远：Fuse 是模糊匹配，img000/img001/img002 这种
+        # 只差一位的名字搜 img001 会命中全部 3 条，测不出过滤。
+        items = [
+            {"name": n, "width": 256, "height": 256, "ctime": i, "mtime": i}
+            for i, n in enumerate(["cat.png", "dog.png", "bird.png"])
+        ]
+        ctx, pg, _ = _page_with_medias(
+            browser_instance, iopaint_file_manager_server, {"input": (items, 3)}
+        )
+
+        _open_file_manager(pg)
+        expect(pg.get_by_text("Images (3)")).to_be_visible(timeout=5000)
+
+        pg.get_by_placeholder("Search by file name").fill("cat")
+        # 搜索是 300ms 防抖 + 一次全量拉取（limit=0），等结果收窄到 1 条
+        expect(pg.get_by_text("Images (1)")).to_be_visible(timeout=8000)
+        expect(_fm_dialog(pg).locator("img")).to_have_count(1, timeout=8000)
+
+    def test_clicking_a_photo_opens_it_in_the_editor(
+        self, browser_instance: Browser, iopaint_file_manager_server: str
+    ) -> None:
+        ctx, pg, _ = _page_with_medias(
+            browser_instance, iopaint_file_manager_server, {"input": (_filenames(2), 2)}
+        )
+
+        _open_file_manager(pg)
+        photos = _fm_dialog(pg).locator("img")
+        expect(photos).to_have_count(2, timeout=8000)
+        photos.first.click()
+
+        # 对话框关闭、编辑器出现即说明 getMediaFile → setFile 这条链走通了
+        expect(pg.get_by_placeholder("Search by file name")).to_be_hidden(timeout=5000)
+        expect(pg.locator("canvas").first).to_be_visible(timeout=10000)
+        _wait_image_loaded(pg)
+
+    def test_clicking_a_mask_merges_it_and_runs_inpaint(
+        self, browser_instance: Browser, iopaint_file_manager_server: str
+    ) -> None:
+        # 掩膜目录里的白色 PNG 会被 getMediaBlob → handleFileManagerMaskSelect 读取
+        ctx, pg, _ = _page_with_medias(
+            browser_instance,
+            iopaint_file_manager_server,
+            {"input": (_filenames(1), 1), "mask": (_filenames(1, "mask"), 1)},
+        )
+
+        # 先开一张图：没有 file 时 runInpainting 不会发请求
+        _open_file_manager(pg)
+        photos = _fm_dialog(pg).locator("img")
+        expect(photos).to_have_count(1, timeout=8000)
+        photos.first.click()
+        expect(pg.locator("canvas").first).to_be_visible(timeout=10000)
+        _wait_image_loaded(pg)
+
+        captured: dict = {}
+
+        def capture(route: Any) -> None:
+            captured["request"] = route.request
+            route.continue_()
+
+        pg.route("**/inpaint", capture)
+
+        _open_file_manager(pg)
+        pg.get_by_role("tab", name="Mask Directory").click()
+        masks = _fm_dialog(pg).locator("img")
+        expect(masks).to_have_count(1, timeout=8000)
+        with pg.expect_response("**/inpaint", timeout=20000) as resp:
+            masks.first.click()
+        pg.unroute("**/inpaint")
+
+        assert resp.value.status == 200
+        payload = _inpaint_payload(captured["request"])
+        # extraMasks 非空 → 走整图 PNG 分支，不再带矢量笔迹
+        assert payload.get("mask") is not None, "选中的掩膜没有作为 mask 上传"
+        assert "mask_strokes" not in payload, "有 extraMasks 时不该再传 mask_strokes"
+
+
+class TestSettingsPanel:
+    """设置面板其余页面：Model 列表、Plugins 页禁用态、语言切换、隐藏入口。"""
+
+    def test_model_tab_lists_the_current_model(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        pg.keyboard.press("s")
+        expect(pg.get_by_role("heading", name="Settings")).to_be_visible(timeout=3000)
+
+        # 默认停在 Model 页
+        expect(pg.get_by_text("Current Model")).to_be_visible(timeout=3000)
+        expect(pg.get_by_text("cv2", exact=True).first).to_be_visible()
+        expect(pg.get_by_text("Available models")).to_be_visible()
+
+    def test_plugins_tab_selects_are_disabled_without_plugins(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        pg.keyboard.press("s")
+        expect(pg.get_by_role("heading", name="Settings")).to_be_visible(timeout=3000)
+        pg.get_by_role("button", name="Plugins").click()
+
+        # cv2 服务没启用任何插件 → 三个下拉框全部 disabled
+        # exact=True：否则「Remove Background」还会命中它下面那句
+        # 「Remove background model」说明文案（strict mode 直接报错）
+        expect(pg.get_by_text("Remove Background", exact=True)).to_be_visible(
+            timeout=3000
+        )
+        triggers = _settings_dialog(pg).locator("button[disabled]")
+        assert triggers.count() >= 3, f"插件下拉应全部禁用，实际 {triggers.count()}"
+
+    def test_language_switch_changes_the_document_language(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        pg.keyboard.press("s")
+        expect(pg.get_by_role("heading", name="Settings")).to_be_visible(timeout=3000)
+        pg.get_by_role("button", name="General").click()
+
+        assert pg.evaluate("() => document.documentElement.lang") == "en"
+
+        # 语言下拉当前值是 English，第二项是另一门语言（zh-CN）
+        _settings_dialog(pg).locator("button").filter(has_text="English").first.click()
+        options = pg.get_by_role("option")
+        expect(options).to_have_count(2, timeout=3000)
+        options.nth(1).click()
+
+        expect(pg.locator("html")).to_have_attribute("lang", "zh-CN", timeout=5000)
+        raw = pg.evaluate("() => localStorage.getItem('IOPAINT_LOCALE')")
+        assert raw == "zh-CN", f"语言选择没有写进 localStorage：{raw}"
+
+    def test_disable_model_switch_hides_the_settings_entry(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, server_overrides={"disableModelSwitch": True}
+        )
+        # 上传按钮是 <label> 包着一个 icon wrapper div（ImageUploadButton 用
+        # asChild 把 IconButton 的样式给了 div），所以不是 button 而是 label。
+        expect(pg.locator("label:has(svg.lucide-image)")).to_be_visible(timeout=5000)
+        assert pg.locator("button:has(svg.lucide-settings)").count() == 0, (
+            "disableModelSwitch 时不该出现设置入口"
+        )
+
+    def test_no_file_manager_entry_without_input_dir(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        # 没带 --input：server-config 的 enableFileManager 为 false
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        expect(pg.locator("label:has(svg.lucide-image)")).to_be_visible(timeout=5000)
+        assert pg.locator("button:has(svg.lucide-folder-closed)").count() == 0, (
+            "没有 input 目录时不该出现文件管理器入口"
+        )
+
+
+class TestRerunPreviousMask:
+    """顶栏 RotateCw：悬停预览上一轮掩膜、移出撤掉、点击按上一轮掩膜重跑。"""
+
+    def test_hover_previews_and_click_reruns_the_last_mask(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        rerun = pg.locator("button:has(svg.lucide-rotate-cw)")
+        expect(rerun).to_be_visible(timeout=3000)
+
+        with pg.expect_response("**/inpaint", timeout=20000) as first:
+            _draw_stroke(pg)
+        assert first.value.status == 200
+        expect(_save_button(pg)).to_be_enabled(timeout=10000)
+        _wait_mask_cleared(pg)
+
+        # 悬停：temporaryMasks 推出上一轮掩膜的预览
+        rerun.hover()
+        pg.wait_for_function(
+            """() => {
+                const canvas = document.querySelectorAll('canvas')[1];
+                if (!canvas) return false;
+                const { data } = canvas.getContext('2d')
+                    .getImageData(0, 0, canvas.width, canvas.height);
+                for (let i = 3; i < data.length; i += 4) {
+                    if (data[i] !== 0) return true;
+                }
+                return false;
+            }""",
+            timeout=5000,
+        )
+
+        # 移出：hidePrevMask 清掉 temporaryMasks
+        pg.mouse.move(5, 5)
+        _wait_mask_cleared(pg, timeout=5000)
+
+        captured: dict = {}
+
+        def capture(route: Any) -> None:
+            captured["request"] = route.request
+            route.continue_()
+
+        pg.route("**/inpaint", capture)
+        with pg.expect_response("**/inpaint", timeout=20000) as second:
+            rerun.click()
+        pg.unroute("**/inpaint")
+
+        assert second.value.status == 200
+        payload = _inpaint_payload(captured["request"])
+        assert _strokes_from(payload), "重跑没有带上上一轮的笔迹"
+
+
+# 假的扩散模型描述：mock 掉 GET /model 让 isSD() 为真，SidePanel 里才会
+# 出现 cropper/extender 开关，Editor 也才会渲染对应的裁剪框浮层。
+DIFFUSION_MODEL = {
+    "name": "fake-sd",
+    "path": "fake-sd",
+    "model_type": "diffusers_sd_inpaint",
+    "support_strength": True,
+    "support_outpainting": True,
+    "support_controlnet": False,
+    "support_brushnet": False,
+    "support_powerpaint_v2": False,
+    "controlnets": [],
+    "brushnets": [],
+    "support_lcm_lora": False,
+    "is_single_file_diffusers": False,
+    "need_prompt": False,
+}
+
+
+def _enable_cropper_switch(pg: Any) -> None:
+    """侧栏里的 Cropper 开关（id=cropper），打开后 Editor 渲染裁剪框。"""
+    switch = pg.locator("#cropper")
+    expect(switch).to_be_visible(timeout=5000)
+    switch.click()
+    expect(switch).to_have_attribute("data-state", "checked", timeout=3000)
+
+
+def _info_bar_size(pg: Any) -> str:
+    """裁剪框/扩展框左上角那个「宽 x 高」读数。"""
+    bar = pg.locator("div.rounded-full").filter(
+        has_text=__import__("re").compile(r"^\d+ x \d+$")
+    )
+    expect(bar).to_have_count(1, timeout=5000)
+    return bar.inner_text().strip()
+
+
+class TestCropperDrag:
+    """扩散模型的裁剪框：拖右边界能改宽度，读数与请求体一起变。
+
+    用 mock 的 `/model` 拿到 diffusion 模型，才不必真下权重就能进到
+    `Cropper` 的渲染分支（cv2/lama 下 isSD() 为 false，整块浮层不挂载）。
+
+    注意：model_type != inpaint 让 runMannually() 也为 true（states.ts），
+    所以画完一笔**不会**自动打 /inpaint，得按 Shift+R 手动跑（diffusion 模型
+    下没有工具栏的 Run 按钮 —— 它只在 enableManualInpainting && inpaint 时渲染）。
+    """
+
+    def test_dragging_the_right_edge_grows_the_crop(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server, model=DIFFUSION_MODEL)
+        # 必须是 800² 而不是 _upload_image 的 256²：Cropper 的 maxWidth 就是图宽，
+        # 256² 时 minWidth=maxWidth=256，起始宽 512 已被 clamp 死，拖不动。
+        _upload_pattern_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _enable_cropper_switch(pg)
+
+        before = _info_bar_size(pg)
+        handle = pg.locator('[data-ord="right"]').last
+        bb = handle.bounding_box()
+        assert bb is not None
+
+        cx, cy = bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2
+        pg.mouse.move(cx, cy)
+        pg.mouse.down()
+        pg.mouse.move(cx + 40, cy, steps=8)
+        pg.mouse.up()
+
+        after = _info_bar_size(pg)
+        assert after != before, f"拖右边界没有改变裁剪框：{before} -> {after}"
+
+        width_before = int(before.split(" x ")[0])
+        width_after = int(after.split(" x ")[0])
+        assert width_after > width_before, f"宽度没有变大：{before} -> {after}"
+
+    def test_cropper_rect_goes_into_the_request(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server, model=DIFFUSION_MODEL)
+        _upload_pattern_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _enable_cropper_switch(pg)
+
+        captured: dict = {}
+
+        def capture(route: Any) -> None:
+            captured["request"] = route.request
+            route.continue_()
+
+        pg.route("**/inpaint", capture)
+        _draw_stroke(pg)
+        # 扩散模型下是手动模式，落笔不会自动跑：Shift+R 是唯一的「跑」入口
+        with pg.expect_response("**/inpaint", timeout=20000) as resp:
+            pg.keyboard.press("Shift+R")
+        pg.unroute("**/inpaint")
+
+        assert resp.value.status == 200
+        payload = _inpaint_payload(captured["request"])
+        assert payload["use_croper"] == "true"
+        assert int(payload["croper_width"]) > 0
+        assert int(payload["croper_height"]) > 0
+
+
+
+class TestDropUpload:
+    """App.tsx 的 window drop 监听：单图入画布、多文件/非图片各弹自己的 toast。"""
+
+    def test_drop_single_image_opens_it(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+        _dispatch_drop(
+            pg, [{"name": "dropped.png", "type": "image/png", "b64": _png_b64()}]
+        )
+        expect(pg.locator("canvas").first).to_be_visible(timeout=10000)
+        _wait_image_loaded(pg)
+        ctx.close()
+
+    def test_drop_multiple_files_toasts(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+        b64 = _png_b64()
+        _dispatch_drop(
+            pg,
+            [
+                {"name": "a.png", "type": "image/png", "b64": b64},
+                {"name": "b.png", "type": "image/png", "b64": b64},
+            ],
+        )
+        expect(_toast_text(pg, "Please drag and drop only one file")).to_be_visible(
+            timeout=5000
+        )
+        # 多文件被拒：不该有画布出现
+        expect(pg.locator("canvas")).to_have_count(0)
+        ctx.close()
+
+    def test_drop_non_image_file_toasts(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+        _dispatch_drop(
+            pg, [{"name": "notes.txt", "type": "text/plain", "b64": "aGVsbG8="}]
+        )
+        expect(_toast_text(pg, "Please drag and drop an image file")).to_be_visible(
+            timeout=5000
+        )
+        expect(pg.locator("canvas")).to_have_count(0)
+        ctx.close()
+
+
+class TestPasteUpload:
+    """App.tsx 的 window paste 监听：剪贴板里有图片才接管，否则完全不干扰。"""
+
+    def test_paste_image_opens_it(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+        _dispatch_paste(
+            pg, [{"name": "clip.png", "type": "image/png", "b64": _png_b64()}]
+        )
+        expect(pg.locator("canvas").first).to_be_visible(timeout=10000)
+        _wait_image_loaded(pg)
+        ctx.close()
+
+    def test_paste_text_does_not_open_anything(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+        _dispatch_paste(pg, [{"text": "just text"}])
+        pg.wait_for_timeout(500)
+        expect(pg.locator("canvas")).to_have_count(0)
+        # 空状态的引导文案还在，粘贴文本没有把页面搅乱
+        expect(pg.get_by_text("Click here or drag an image file")).to_be_visible()
+        ctx.close()
+
+
+class TestPluginMenu:
+    """插件下拉菜单：条目按 serverConfig.plugins 挂载，无图时全部 disabled。"""
+
+    def test_menu_lists_every_enabled_plugin(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _page_with_plugins(browser_instance, iopaint_server, PLUGIN_INFOS)
+        trigger = pg.locator("button:has(svg.lucide-blocks)")
+        expect(trigger).to_be_visible(timeout=5000)
+        trigger.click()
+
+        for name in (
+            "RemoveBG",
+            "Anime Segmentation",
+            "RealESRGAN",
+            "GFPGAN",
+            "RestoreFormer",
+            "Interactive Segmentation",
+        ):
+            expect(pg.get_by_role("menuitem", name=name)).to_be_visible(timeout=3000)
+        ctx.close()
+
+    def test_menu_items_disabled_without_an_image(
+        self, browser_instance: Browser, iopaint_server: str
+    ) -> None:
+        ctx, pg = _page_with_plugins(browser_instance, iopaint_server, PLUGIN_INFOS)
+        pg.locator("button:has(svg.lucide-blocks)").click()
+
+        # GFPGAN 是普通 DropdownMenuItem，disabled={!file} → Radix 打 data-disabled
+        gfpgan = pg.get_by_role("menuitem", name="GFPGAN")
+        expect(gfpgan).to_have_attribute("data-disabled", "")
+        # RealESRGAN 是 SubTrigger，同样带 disabled
+        expect(pg.get_by_role("menuitem", name="RealESRGAN")).to_have_attribute(
+            "data-disabled", ""
+        )
+        ctx.close()
+
+    def test_gen_image_and_mask_submenu(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_plugins(browser_instance, iopaint_server, PLUGIN_INFOS)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        pg.locator("button:has(svg.lucide-blocks)").click()
+        remove_bg = pg.get_by_role("menuitem", name="RemoveBG")
+        expect(remove_bg).to_be_enabled()
+        remove_bg.hover()
+        # 子菜单两个动作：去背景 / 生成掩膜
+        expect(pg.get_by_role("menuitem", name="Remove Background")).to_be_visible(
+            timeout=3000
+        )
+        expect(pg.get_by_role("menuitem", name="Generate Mask")).to_be_visible(
+            timeout=3000
+        )
+        ctx.close()
+
+    def test_realesrgan_submenu_has_two_scales(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_plugins(browser_instance, iopaint_server, PLUGIN_INFOS)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        pg.locator("button:has(svg.lucide-blocks)").click()
+        pg.get_by_role("menuitem", name="RealESRGAN").hover()
+        expect(pg.get_by_role("menuitem", name="upscale 2x")).to_be_visible(
+            timeout=3000
+        )
+        expect(pg.get_by_role("menuitem", name="upscale 4x")).to_be_visible(
+            timeout=3000
+        )
+        ctx.close()
+
+    def test_running_plugin_shows_spinner_in_trigger(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        """isPluginRunning 期间触发器换成 spinner（role=status）。"""
+        ctx, pg = _page_with_plugins(browser_instance, iopaint_server, PLUGIN_INFOS)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        def hang(route: Any) -> None:
+            # 永不返回：isPluginRunning 停在 true，spinner 可稳定断言
+            pass
+
+        pg.route("**/run_plugin_gen_image", hang)
+
+        pg.locator("button:has(svg.lucide-blocks)").click()
+        gfpgan = pg.get_by_role("menuitem", name="GFPGAN")
+        # 图片没画完时条目还是 disabled，点了 Radix 直接吞掉，不会发请求
+        expect(gfpgan).to_be_enabled(timeout=5000)
+        # expect_request 在请求发出时即满足，不受 hang 路由（永不响应）影响
+        with pg.expect_request("**/run_plugin_gen_image", timeout=8000):
+            gfpgan.click()
+
+        expect(pg.locator('button:has([role="status"])')).to_be_visible(timeout=8000)
+
+        pg.unroute("**/run_plugin_gen_image")
+        ctx.close()
+
+
+class TestInteractiveSeg:
+    """交互式分割：点画布取点 → 后端回掩膜 → Cancel 复位 / Accept 落入 extraMasks。"""
+
+    @staticmethod
+    def _enter_seg_mode(browser_instance: Browser, base_url: str, tmp_path: Path) -> tuple:
+        ctx, pg = _page_with_plugins(browser_instance, base_url, PLUGIN_INFOS)
+        # 菜单项在无图时是 disabled，必须先有图片才能点进去
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        # 真实布局里从插件菜单进入；这里同样走菜单，顺带守住入口接线
+        pg.locator("button:has(svg.lucide-blocks)").click()
+        pg.get_by_role("menuitem", name="Interactive Segmentation").click()
+        return ctx, pg
+
+    @staticmethod
+    def _click_canvas_and_wait_for_mask(pg: Any) -> None:
+        """在掩膜画布上点一下，等 /run_plugin_gen_mask 的响应落地。"""
+        bb = pg.locator("canvas").nth(1).bounding_box()
+        with pg.expect_response("**/run_plugin_gen_mask", timeout=15000) as resp:
+            pg.mouse.click(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2)
+        assert resp.value.status == 200
+        pg.wait_for_timeout(500)
+
+    def test_cancel_resets_without_making_a_mask(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = self._enter_seg_mode(browser_instance, iopaint_server, tmp_path)
+
+        def fake_mask(route: Any) -> None:
+            route.fulfill(
+                status=200,
+                content_type="image/png",
+                body=base64.b64decode(_png_b64((256, 256), (255, 255, 255))),
+            )
+
+        pg.route("**/run_plugin_gen_mask", fake_mask)
+        self._click_canvas_and_wait_for_mask(pg)
+
+        accept = pg.get_by_role("button", name="Accept")
+        cancel = pg.get_by_role("button", name="Cancel")
+        expect(accept).to_be_visible(timeout=5000)
+        cancel.click()
+
+        # Cancel 复位：确认条消失，且没有把临时掩膜并进 extraMasks
+        expect(accept).to_be_hidden(timeout=3000)
+        pg.wait_for_timeout(300)
+        assert _canvas_pixel_count(pg) == 0, "Cancel 之后掩膜画布上还留着分割结果"
+
+        pg.unroute("**/run_plugin_gen_mask")
+        ctx.close()
+
+    def test_accept_merges_mask_into_extra_masks(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = self._enter_seg_mode(browser_instance, iopaint_server, tmp_path)
+
+        def fake_mask(route: Any) -> None:
+            route.fulfill(
+                status=200,
+                content_type="image/png",
+                body=base64.b64decode(_png_b64((256, 256), (255, 255, 255))),
+            )
+
+        pg.route("**/run_plugin_gen_mask", fake_mask)
+        self._click_canvas_and_wait_for_mask(pg)
+
+        pg.get_by_role("button", name="Accept").click()
+        expect(pg.get_by_role("button", name="Accept")).to_be_hidden(timeout=3000)
+
+        # Accept 把 tmpInteractiveSegMask 推进 extraMasks：掩膜画布上真的出现了像素
+        pg.wait_for_function(
+            """() => {
+                const canvas = document.querySelectorAll('canvas')[1];
+                if (!canvas) return false;
+                const { data } = canvas.getContext('2d')
+                    .getImageData(0, 0, canvas.width, canvas.height);
+                for (let i = 3; i < data.length; i += 4) {
+                    if (data[i] !== 0) return true;
+                }
+                return false;
+            }""",
+            timeout=5000,
+        )
+
+        # 交互分割态已退出：再进入绘制应该恢复画笔而不是继续加点
+        expect(pg.get_by_role("button", name="Accept")).to_have_count(0)
+
+        pg.unroute("**/run_plugin_gen_mask")
+        ctx.close()
+
+
+class TestManualRunButton:
+    """手动模式的工具栏 Run 按钮（Eraser 图标）：无笔画时 disabled，点击打 /inpaint。"""
+
+    def test_run_button_disabled_until_a_stroke_exists(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _fresh_page(browser_instance, iopaint_server)
+
+        pg.keyboard.press("s")
+        expect(pg.get_by_role("heading", name="Settings")).to_be_visible(timeout=3000)
+        pg.get_by_role("button", name="General").click()
+        switch = pg.get_by_role("switch").first
+        switch.click()
+        expect(switch).to_have_attribute("aria-checked", "true", timeout=3000)
+        pg.keyboard.press("s")
+        expect(pg.get_by_role("heading", name="Settings")).to_be_hidden(timeout=3000)
+        _wait_interactive(pg)
+
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        run_btn = pg.locator("button:has(svg.lucide-eraser)")
+        expect(run_btn).to_be_visible(timeout=3000)
+        expect(run_btn).to_be_disabled()
+
+        _draw_stroke(pg)
+        expect(run_btn).to_be_enabled(timeout=3000)
+
+        captured: dict = {}
+
+        def capture(route: Any) -> None:
+            # expect_request 拿到的 Request 上 post_data_buffer 可能已经取不到
+            # （请求结束后被浏览器丢弃，读到空 body）；在 route 处理器里抓才稳定
+            captured["request"] = route.request
+            route.continue_()
+
+        pg.route("**/inpaint", capture)
+        with pg.expect_response("**/inpaint", timeout=15000) as resp:
+            run_btn.click()
+        pg.unroute("**/inpaint")
+        assert resp.value.status == 200
+
+        payload = _inpaint_payload(captured["request"])
+        assert payload.get("mask_strokes"), "Run 按钮发出的请求里没有笔迹"
+
+        ctx.close()
+
+
+
+# ── 第七轮：画布缩放/平移、复制到剪贴板、保存下载 ──────────────────────
+
+def _transform_style(pg: Any) -> str:
+    """react-zoom-pan-pinch 的当前变换串（`translate(Xpx, Ypx) scale(S)`）。
+
+    这是「缩放/平移到哪儿了」唯一可靠的读数：组件把状态存在内部 ref 里，
+    只有这个 style 会反映出来；挡位（disabled）则看按钮。
+    """
+    return pg.evaluate(
+        """() => {
+            const el = document.querySelector('.react-transform-component');
+            return el ? el.style.transform : '';
+        }"""
+    )
+
+
+def _transform_parts(style: str) -> tuple:
+    """`translate(380px, 100px) scale(0.65)` → ((380.0, 100.0), 0.65)。"""
+    body = style.split("translate(", 1)[1]
+    nums, rest = body.split(")", 1)
+    x, y = (float(v.strip().rstrip("px")) for v in nums.split(","))
+    scale = float(rest.split("scale(", 1)[1].rstrip(")"))
+    return (x, y), scale
+
+
+def _reset_zoom_button(pg: Any) -> Locator:
+    """重置缩放的 Expand 按钮（Editor.tsx:2188，全仓库只此一处用 lucide-expand）。"""
+    return pg.locator("button:has(svg.lucide-expand)")
+
+
+class TestCanvasZoomPan:
+    """滚轮平移、Ctrl+滚轮缩放、中键拖动平移、重置缩放按钮、画布上抑制右键菜单。"""
+
+    def test_plain_wheel_pans_without_changing_the_scale(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        (x0, y0), scale0 = _transform_parts(_transform_style(pg))
+        bb = pg.locator("canvas").first.bounding_box()
+        pg.mouse.move(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2)
+        pg.mouse.wheel(0, 200)
+        pg.wait_for_timeout(600)
+
+        (x1, y1), scale1 = _transform_parts(_transform_style(pg))
+        assert (x1, y1) != (x0, y0), "普通滚轮没有平移画面"
+        assert scale1 == scale0, f"普通滚轮不该改缩放：{scale0} -> {scale1}"
+        ctx.close()
+
+    def test_ctrl_wheel_zooms_in(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        _, scale0 = _transform_parts(_transform_style(pg))
+        bb = pg.locator("canvas").first.bounding_box()
+        pg.mouse.move(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2)
+        pg.keyboard.down("Control")
+        pg.mouse.wheel(0, -300)
+        pg.keyboard.up("Control")
+        pg.wait_for_timeout(600)
+
+        _, scale1 = _transform_parts(_transform_style(pg))
+        assert scale1 > scale0, f"Ctrl+滚轮没有放大：{scale0} -> {scale1}"
+        ctx.close()
+
+    def test_reset_zoom_button_restores_the_initial_transform(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        initial = _transform_style(pg)
+        reset_btn = _reset_zoom_button(pg)
+        # 未缩放未平移时按钮是灰的（disabled = scale === minScale && !panned）
+        expect(reset_btn).to_be_disabled()
+
+        bb = pg.locator("canvas").first.bounding_box()
+        pg.mouse.move(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2)
+        pg.mouse.wheel(0, 200)
+        pg.wait_for_timeout(600)
+        expect(reset_btn).to_be_enabled(timeout=3000)
+
+        reset_btn.click()
+        pg.wait_for_timeout(900)
+        assert _transform_style(pg) == initial, "重置缩放没有回到初始变换"
+        expect(reset_btn).to_be_disabled()
+        ctx.close()
+
+    def test_middle_button_drag_pans_without_painting(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        bb = pg.locator("canvas").first.bounding_box()
+        cx, cy = bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2
+        before, _ = _transform_parts(_transform_style(pg))
+
+        pg.mouse.move(cx, cy)
+        pg.mouse.down(button="middle")
+        pg.mouse.move(cx - 80, cy - 60, steps=8)
+        pg.mouse.up(button="middle")
+        pg.wait_for_timeout(600)
+
+        after, _ = _transform_parts(_transform_style(pg))
+        assert after != before, "中键拖动没有平移画面"
+        assert _canvas_pixel_count(pg) == 0, "中键拖动应该是平移，不能在掩膜上画"
+        ctx.close()
+
+    def test_canvas_contextmenu_is_suppressed(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        # dispatchEvent 在第一个 preventDefault 处停下并返回 false
+        prevented = pg.evaluate(
+            """() => {
+                const canvas = document.querySelectorAll('canvas')[1];
+                if (!canvas) return null;
+                return !canvas.dispatchEvent(
+                    new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+                );
+            }"""
+        )
+        assert prevented is True, "掩膜画布没有拦下 contextmenu"
+        ctx.close()
+
+
+class TestCopyToClipboard:
+    """Ctrl+C 把当前修复结果按原图分辨率拷进剪贴板，并弹 toast。
+
+    需要真实剪贴板权限：Chromium 下 `clipboard-write` 只有 active tab 自动授予，
+    读回来还要 `clipboard-read`，所以 context 上显式给这两个权限。
+    """
+
+    def test_ctrl_c_copies_the_result_and_toasts(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance,
+            iopaint_server,
+            context_kwargs={
+                "permissions": ["clipboard-read", "clipboard-write"]
+            },
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _draw_stroke(pg)
+        _wait_interactive(pg)
+        # renders 非空才会写剪贴板；保存按钮的 enabled 就是 renders.length > 0
+        expect(_save_button(pg)).to_be_enabled(timeout=15000)
+
+        pg.keyboard.press("Control+c")
+        expect(_toast_text(pg, "Copy inpainting result to clipboard")).to_be_visible(
+            timeout=8000
+        )
+
+        types = pg.evaluate(
+            """async () => {
+                const items = await navigator.clipboard.read();
+                return items.flatMap((item) => item.types);
+            }"""
+        )
+        assert "image/png" in types, f"剪贴板里没有 PNG：{types}"
+        ctx.close()
+
+    def test_copy_is_inert_before_the_first_inpaint(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        # renders 为空时热键直接返回：不该弹 toast，也不该写剪贴板
+        ctx, pg = _page_with_config(
+            browser_instance,
+            iopaint_server,
+            context_kwargs={
+                "permissions": ["clipboard-read", "clipboard-write"]
+            },
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+
+        pg.keyboard.press("Control+c")
+        pg.wait_for_timeout(1500)
+        assert _toast_text(pg, "Copy inpainting result to clipboard").count() == 0, (
+            "还没跑过一次修复就弹了复制成功的 toast"
+        )
+        ctx.close()
+
+
+class TestSaveImage:
+    """保存按钮的两条分支：服务端自动保存 与 浏览器下载。"""
+
+    def test_saving_posts_to_the_server_when_auto_saving_is_on(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        # conftest 起的服务带 --output-dir，所以 enableAutoSaving 默认为 true
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _draw_stroke(pg)
+        _wait_interactive(pg)
+
+        saved: dict = {}
+
+        def capture(route: Any) -> None:
+            saved["request"] = route.request
+            route.continue_()
+
+        pg.route("**/save_image", capture)
+        with pg.expect_response("**/save_image", timeout=15000) as resp:
+            _save_button(pg).click()
+        pg.unroute("**/save_image")
+
+        assert resp.value.status == 200
+        payload = _parse_multipart(
+            saved["request"].post_data_buffer or b"",
+            saved["request"].headers["content-type"],
+        )
+        # 文件部件叫 file（见 api.ts 的 saveBlobToOutput），服务端按里面的
+        # File.name 落地，所以扩展名必须在文件名里，不是单独字段。
+        filename = _parse_filename(saved["request"])
+        assert filename.endswith(".png") or filename.endswith(".jpg"), filename
+        expect(_toast_text(pg, "Save image success")).to_be_visible(timeout=8000)
+        ctx.close()
+
+    def test_saving_downloads_when_auto_saving_is_off(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance,
+            iopaint_server,
+            server_overrides={"enableAutoSaving": False, "enableDownloadMask": True},
+            context_kwargs={"accept_downloads": True},
+        )
+        # 上传文件名决定下载名：photo.png → photo_cleanup.png
+        test_img = tmp_path / "photo.png"
+        from PIL import Image
+
+        Image.new("RGB", (256, 256), color=(100, 200, 50)).save(str(test_img))
+        pg.locator('input[type="file"]').first.set_input_files(str(test_img))
+        pg.locator("canvas").first.wait_for(state="visible", timeout=10000)
+        _wait_image_loaded(pg)
+        _draw_stroke(pg)
+        _wait_interactive(pg)
+
+        with pg.expect_download(timeout=15000) as download:
+            _save_button(pg).click()
+
+        assert download.value.suggested_filename == "photo_cleanup.png"
+        ctx.close()
+
+# ── 第八轮：扩散侧栏 / PromptInput / Mask OP（mock /model，不需要权重） ──────
+
+# `diffusers_sd_inpaint` 才渲染的完整侧栏：prompt、negative prompt、strength/steps/
+# guidance/sampler/seed、LCM LoRA、ControlNet、BrushNet、PowerPaint V2、match
+# histograms、Mask OP。字段形状必须与 `web_app/src/lib/types.ts` 的 `ModelInfo`
+# 一致 —— `controlnets` / `brushnets` 是 `string[]`，塞对象会让 React 渲染时抛错、
+# 整棵 React 树卸载（页面只剩空 <div id="root">），症状是上传输入框直接消失。
+FULL_DIFFUSION_MODEL = {
+    **DIFFUSION_MODEL,
+    "name": "fake-sd-full",
+    "path": "fake-sd-full",
+    "need_prompt": True,
+    "support_controlnet": True,
+    "support_brushnet": True,
+    "support_powerpaint_v2": True,
+    "support_lcm_lora": True,
+    "controlnets": ["lllyasviel/control_v11p_sd15_canny"],
+    "brushnets": ["random_mask_brushnet_ckpt"],
+}
+
+
+def _sidebar(pg: Any) -> Locator:
+    """扩散侧栏。
+
+    不能用 `[role="dialog"]` 或按标题定位：SidePanel 的 Radix Sheet 与文件管理器
+    都可能同时挂着 role=dialog。`#match-histograms` 只在 `DiffusionOptions` 里渲染，
+    拿它当锚点最稳（cv2/LDM 面板和大模型面板都没有这个 id）。
+    """
+    return pg.locator('[role="dialog"]').filter(has=pg.locator("#match-histograms"))
+
+
+class TestDiffusionSidebar:
+    """扩散模型的侧栏选项：渲染、开关联动，以及选项真的进了 /inpaint 请求体。
+
+    全部靠 mock `GET /api/v1/model`（`FULL_DIFFUSION_MODEL`），不需要任何权重 ——
+    计划里 P3 记的「需另起带扩散模型的服务（可能需权重）」其实不成立。
+    """
+
+    def test_sidebar_renders_every_supported_section(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, model=FULL_DIFFUSION_MODEL
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        for label in (
+            "Cropper",
+            "Extender",
+            "Mask OP",
+            "Match histograms",
+            "Steps",
+            "Guidance",
+            "Strength",
+            "Sampler",
+            "Seed",
+            "Negative prompt",
+            "BrushNet",
+            "PowerPaint V2",
+            "ControlNet",
+            "LCM LoRA",
+        ):
+            expect(_sidebar(pg).get_by_text(label, exact=True).first).to_be_visible(
+                timeout=5000
+            )
+        ctx.close()
+
+    def test_controlnet_and_brushnet_are_mutually_exclusive(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, model=FULL_DIFFUSION_MODEL
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        # ControlNet 的权重输入随开关变 disabled（`disabled={!enableControlnet}`）；
+        # BrushNet 的 NumberInput 没有这个 prop，所以后者只能看开关本身的状态。
+        controlnet = _sidebar(pg).locator("#controlnet")
+        brushnet = _sidebar(pg).locator("#brushnet")
+        controlnet_weight = _sidebar(pg).locator("#controlnet-weight")
+
+        expect(controlnet_weight).to_be_disabled()
+        expect(controlnet).to_have_attribute("aria-checked", "false")
+
+        controlnet.click()
+        expect(controlnet).to_have_attribute("aria-checked", "true", timeout=3000)
+        expect(controlnet_weight).to_be_enabled()
+
+        # 开 BrushNet 会顺手关掉 ControlNet / PowerPaint / LCM LoRA（见 updateEnableBrushNet）
+        brushnet.click()
+        expect(brushnet).to_have_attribute("aria-checked", "true", timeout=3000)
+        expect(controlnet).to_have_attribute("aria-checked", "false", timeout=3000)
+        expect(controlnet_weight).to_be_disabled()
+        ctx.close()
+
+    def test_cropper_and_extender_switches_are_mutually_exclusive(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        # DiffusionOptions 里开 extender 会顺手关 cropper（两者不能同时生效）
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, model=FULL_DIFFUSION_MODEL
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        cropper = _sidebar(pg).locator("#cropper")
+        extender = _sidebar(pg).locator("#extender")
+        cropper.click()
+        expect(cropper).to_have_attribute("aria-checked", "true", timeout=3000)
+
+        extender.click()
+        expect(extender).to_have_attribute("aria-checked", "true", timeout=3000)
+        expect(cropper).to_have_attribute("aria-checked", "false", timeout=3000)
+        ctx.close()
+
+    def test_default_diffusion_settings_reach_the_request(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, model=FULL_DIFFUSION_MODEL
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        captured: dict = {}
+
+        def capture(route: Any) -> None:
+            captured["request"] = route.request
+            route.continue_()
+
+        pg.route("**/inpaint", capture)
+        _draw_stroke(pg)
+        # 扩散模型带 model_type != "inpaint"，runMannually() 为 true，落笔不自动跑
+        with pg.expect_response("**/inpaint", timeout=20000) as resp:
+            pg.keyboard.press("Shift+R")
+        pg.unroute("**/inpaint")
+
+        assert resp.value.status == 200
+        payload = _inpaint_payload(captured["request"])
+        # 默认值来自 states.ts 的 defaultValues.settings
+        assert payload["sd_steps"] == "50", payload.get("sd_steps")
+        assert payload["sd_sampler"] == "DPM++ 2M", payload.get("sd_sampler")
+        assert payload["sd_strength"] == "1", payload.get("sd_strength")
+        assert payload["sd_guidance_scale"] == "7.5", payload.get("sd_guidance_scale")
+        ctx.close()
+
+
+class TestPromptInput:
+    """底部 prompt 输入框与 Paint 按钮。"""
+
+    def test_prompt_reaches_the_request(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, model=FULL_DIFFUSION_MODEL
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        pg.get_by_placeholder("I want to repaint of...").fill("a red chair")
+
+        captured: dict = {}
+
+        def capture(route: Any) -> None:
+            captured["request"] = route.request
+            route.continue_()
+
+        pg.route("**/inpaint", capture)
+        _draw_stroke(pg)
+        with pg.expect_response("**/inpaint", timeout=20000) as resp:
+            pg.get_by_role("button", name="Paint", exact=True).click()
+        pg.unroute("**/inpaint")
+
+        assert resp.value.status == 200
+        assert _inpaint_payload(captured["request"])["prompt"] == "a red chair"
+        ctx.close()
+
+    def test_ctrl_enter_with_an_empty_prompt_does_nothing(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        # PromptInput 的 Ctrl+Enter 分支要求 prompt 非空
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, model=FULL_DIFFUSION_MODEL
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        hits: list = []
+
+        def capture(route: Any) -> None:
+            hits.append(route.request.url)
+            route.continue_()
+
+        pg.route("**/inpaint", capture)
+        prompt = pg.get_by_placeholder("I want to repaint of...")
+        prompt.click()
+        prompt.press("Control+Enter")
+        pg.wait_for_timeout(1500)
+        pg.unroute("**/inpaint")
+
+        assert not hits, f"prompt 为空时 Ctrl+Enter 不该发请求：{hits}"
+        ctx.close()
+
+
+class TestMaskOperations:
+    """Mask OP 的 Expand / Shrink / Reverse / Clear 改的是掩膜画布的像素。"""
+
+    def test_clear_empties_the_mask(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, model=FULL_DIFFUSION_MODEL
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        # 扩散模型不会自动跑修复，松手后笔迹就在画布上
+        _draw_stroke(pg)
+        pg.wait_for_timeout(400)
+        assert _canvas_pixel_count(pg) > 0, "还没画上就断言 Clear"
+
+        _sidebar(pg).get_by_text("Clear", exact=True).click()
+        pg.wait_for_timeout(400)
+        assert _canvas_pixel_count(pg) == 0, "Clear 没有清空笔迹"
+        ctx.close()
+
+    def test_expand_grows_the_mask_through_the_backend(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, model=FULL_DIFFUSION_MODEL
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        # 扩散模型下 runMannually() 为 true，落笔不自动跑，掩膜会一直留在画布上 ——
+        # 比先切手动模式省事，也不用碰 Settings 里那一堆 switch。
+        _draw_stroke(pg)
+        pg.wait_for_timeout(400)
+        before = _canvas_pixel_count(pg)
+        assert before > 0, "还没画上就断言 Expand"
+
+        with pg.expect_response("**/adjust_mask", timeout=15000) as resp:
+            _sidebar(pg).get_by_text("Expand", exact=True).click()
+        assert resp.value.status == 200
+        pg.wait_for_timeout(800)
+        assert _canvas_pixel_count(pg) > before, "Expand 之后掩膜没有变大"
+        ctx.close()
+
+# ── 第九轮：扩散进度条 ──────────────────────────────────────────────
+
+def _progress_indicator(pg: Any) -> Locator:
+    """DiffusionProgress 的容器。
+
+    它一直在 DOM 里（靠 `visibility` 切换），所以不能用 to_be_visible() 判断 ——
+    Playwright 认为 `visibility: hidden` 的元素不可见，但 `hidden` 的父容器里
+    子元素依然是 visible 的。这里直接读父容器计算样式。
+    """
+    return pg.locator('[role="progressbar"]')
+
+
+class TestDiffusionProgress:
+    """socket.io 进度条：只有「连上 + 正在跑 + 扩散模型」三条同时成立才显示。
+
+    真实进度（step 递增）要后端发 `diffusion_progress`，cv2/mock 模型不会发；
+    能稳定验证的是可见性三条件与通过 `/ws/socket.io` 的握手 —— 后者是
+    「连上」这一条的实证（socket 没连上时它一直 hidden）。
+    """
+
+    def test_progress_bar_shows_while_a_diffusion_run_is_in_flight(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        ctx, pg = _page_with_config(
+            browser_instance, iopaint_server, model=FULL_DIFFUSION_MODEL
+        )
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        bar = _progress_indicator(pg)
+        expect(bar).to_have_count(1)
+
+        # 永不响应：isInpainting 停在 true，进度条保持显示
+        pg.route("**/inpaint", lambda route: None)
+        _draw_stroke(pg)
+        pg.keyboard.press("Shift+R")
+
+        pg.wait_for_function(
+            """() => {
+                const bar = document.querySelector('[role="progressbar"]');
+                return bar && bar.parentElement
+                    && getComputedStyle(bar.parentElement).visibility === 'visible';
+            }""",
+            timeout=15000,
+        )
+        ctx.close()
+
+    def test_progress_bar_stays_hidden_for_a_non_diffusion_model(
+        self, browser_instance: Browser, iopaint_server: str, tmp_path: Path
+    ) -> None:
+        # 布局条件里的 isSD() 为 false：即使正在跑，进度条也不该露出来
+        ctx, pg = _page_with_config(browser_instance, iopaint_server)
+        _upload_image(pg, tmp_path)
+        _wait_image_loaded(pg)
+        _wait_interactive(pg)
+
+        pg.route("**/inpaint", lambda route: None)
+        _draw_stroke(pg)
+        pg.wait_for_timeout(1500)
+
+        visibility = pg.evaluate(
+            """() => {
+                const bar = document.querySelector('[role="progressbar"]');
+                return bar && bar.parentElement
+                    ? getComputedStyle(bar.parentElement).visibility : 'missing';
+            }"""
+        )
+        assert visibility == "hidden", f"cv2 模型下进度条不该显示：{visibility}"
         ctx.close()

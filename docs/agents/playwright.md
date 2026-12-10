@@ -21,6 +21,19 @@ there. See "The backend serves the built frontend" in AGENTS.md for how the dist
   `aria-live` region. A document-level `get_by_text` then matches both copies and strict mode throws instead of
   retrying, so `_toast_text()` narrows to the toast viewport
   (`[role="region"][aria-label^="Notifications"]`).
+- `[role="dialog"]` alone is ambiguous: the SidePanel's Radix Sheet is always mounted with `role="dialog"` and no
+  accessible name. Scope by content — `_fm_dialog()` (has the search box) and `_settings_dialog()` (has the
+  `Settings` heading).
+- The header upload control is a `<label>`, not a `<button>`: `ImageUploadButton` renders
+  `<label><IconButton asChild><div class="...icon-button-icon-wrapper">`, so use `label:has(svg.lucide-image)`.
+- `get_by_text("Remove Background")` also matches the description "Remove background model" — pass `exact=True`.
+- `svg.opacity-50` is not unique: the sort `<Select>` chevron carries it too. The two layout buttons' Radix icons are
+  `svg[viewBox="0 0 15 15"][class="opacity-50"]` (heroicons use `0 0 24 24`, which disambiguates).
+- Zoom/pan state is only readable from `.react-transform-component`'s inline `transform` —
+  `translate(Xpx, Ypx) scale(S)`. The reset-zoom button is disabled exactly when
+  `scale === minScale && !panned`, so it doubles as a "did the wheel do anything" assertion.
+- Clipboard cases need `permissions=["clipboard-read", "clipboard-write"]` on the context; save-download cases
+  need `accept_downloads=True`. Both go through `_page_with_config(context_kwargs=...)`.
 
 ## Contexts and fixtures
 
@@ -31,11 +44,21 @@ there. See "The backend serves the built frontend" in AGENTS.md for how the dist
   `localStorage`, so a case that asserts on *default* settings needs a clean context: use `_fresh_page()`.
 - The server comes from the session-scoped `iopaint_server` fixture (`iopaint/tests/conftest.py`): it spawns
   `python -m iopaint start --model cv2 --device cpu` on a free port (`bind(("", 0))`, never 8080). The slow set never
-  binds a port at all.
+  binds a port at all. Its stdout/stderr go to a log file, never a pipe: an undrained `subprocess.PIPE` fills at
+  ~64 KiB, the server then blocks on write, and every later `Page.goto` times out at 30s — the suite only got long
+  enough to hit this at 84 cases.
 - `_upload_image()` waits for the first canvas to become visible, `_wait_image_loaded()` waits until the decoded
   original is actually painted — only then may a test draw.
 - Requests are inspected as they go out: `/inpaint` is multipart, and `_inpaint_payload()` parses the captured body
-  into fields (`mask_strokes` is a JSON string field, `image`/`mask` are raw file parts).
+  into fields (`mask_strokes` is a JSON string field, `image`/`mask` are raw file parts). `_parse_filename()` reads the
+  filename of the first file part — `/save_image` carries the on-disk name there, not in a text field.
+- Route mocks must be registered **before** `pg.goto`. `FileManager` is mounted in the Header and fires its first
+  `/medias` request on mount (its list effect does not depend on `open`), so a `pg.route` added after load misses it
+  and the dialog sticks at `Images (0)` forever. `_page_with_medias()` exists for this ordering.
+- A mocked `/medias` must honour `limit`: returning the whole list makes `fileList.items.length >= total`, and
+  `FileManager.loadMore` bails, so pagination never fires and the second-page case cannot pass.
+- Fuse search is fuzzy — `img000`/`img001`/`img002` all match a query of `img001`. Search cases need
+  distinctly-named fixtures (`cat.png`, `dog.png`, `bird.png`).
 
 ## Delta preview assertions
 
