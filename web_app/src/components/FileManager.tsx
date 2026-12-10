@@ -146,8 +146,10 @@ export default function FileManager(props: Props) {
     total: 0,
   })
   // 搜索沿用全量 Fuse：输入搜索词时才把整份名单拉回来（不含缩略图）
+  // tab 初始为空串：用 IMAGE_TAB 的话，首个搜索词会命中下面 effect 的
+  // `allItems.tab === tab` 守卫而永远不拉全量，搜索只能得到 0 条。
   const [allItems, setAllItems] = useState<{ tab: string; items: Filename[] }>({
-    tab: IMAGE_TAB,
+    tab: "",
     items: [],
   })
   const [photos, setPhotos] = useState<Photo[]>([])
