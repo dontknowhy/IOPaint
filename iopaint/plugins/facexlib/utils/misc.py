@@ -2,8 +2,10 @@ import cv2
 import os
 import os.path as osp
 import torch
-from torch.hub import download_url_to_file, get_dir
+from torch.hub import get_dir
 from urllib.parse import urlparse
+
+from iopaint.downloader import download_file
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -74,7 +76,9 @@ def load_file_from_url(url, model_dir=None, progress=True, file_name=None, save_
     cached_file = os.path.abspath(os.path.join(save_dir, filename))
     if not os.path.exists(cached_file):
         print(f'Downloading: "{url}" to {cached_file}\n')
-        download_url_to_file(url, cached_file, hash_prefix=hash_prefix, progress=progress)
+        # 走 iopaint 自己的下载器：torch.hub 那个不吃镜像源，而且用 Python 默认
+        # cafile（certifi），本机代理装进系统库的根 CA 会让它 TLS 校验失败。
+        download_file(url, cached_file, sha256_prefix=hash_prefix)
     return cached_file
 
 

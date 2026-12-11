@@ -63,6 +63,21 @@ out:
   on shared scheduler state). Request paths therefore hand the whole blocking step — inference plus decode/encode — to
   `await loop.run_in_executor(None, self._inpaint_blocking, ...)` (`api.py`); keep that pattern for new blocking work so
   the event loop stays responsive.
+- Weight downloads all funnel through `iopaint/downloader.py`: `resolve_mirror` rewrites `github.com` →
+  `ghfast.top/https://github.com` (then `gh-proxy.org` as a second candidate) and `huggingface.co` → `hf-mirror.com`, a
+  `Range` probe (`bytes=0-0`) decides between a chunked `ThreadPoolExecutor` pull and a single stream, and everything
+  lands in `<dst>.part` before `os.replace`. Each candidate host is tried in priority order with the direct URL last;
+  `IOPAINT_MIRROR=off` disables rewriting and `IOPAINT_DOWNLOAD_THREADS` (default 8, cap 16) sets the fan-out. A chunk
+  that stalls mid-transfer is resumed from its own offset (`_fetch_range`, `CHUNK_RETRIES` attempts) rather than
+  restarting the file, because mirrors idle out on any chunk — measured on `big-lama.pt` (205 MB, same time window,
+  8 connections × 4 MB pulling 96 MB): `ghfast.top` 2045 / 964 KiB/s against `gh-proxy.org` 663 / 704 KiB/s, and
+  `aria2c -x16` against `gh-proxy.org` reached only 1.63 MB/s, so the ceiling is the mirror throttling each connection,
+  not our driver. `iopaint/__init__.py` calls `setup_download_env()`
+  before anything can `import huggingface_hub`, because the hub freezes `HF_ENDPOINT` into `constants.ENDPOINT` at
+  import time — a later env change is silently ignored, so the mirror endpoint must be set there or not at all.
+  The same call points `REQUESTS_CA_BUNDLE` at the system bundle and `build_ssl_context()` stacks it onto certifi
+  (`load_verify_locations` is additive): a local MITM proxy's root CA lives in the system store, so the default
+  context fails `CERTIFICATE_VERIFY_FAILED` on github.com while the stacked one succeeds.
 - Erase models upload/quantize through `iopaint/model/helper/tensors.py` (uint8 on the bus, float and the `*255`/`clamp`
   on the device, results bit-identical to `norm_img` + `np.clip`), and CUDA's `tensor / scalar` is an approximate
   division — divide by a 0-dim tensor instead, or a few pixel values drift by 1.

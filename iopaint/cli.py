@@ -17,6 +17,7 @@ from iopaint.const import (
     DEFAULT_MODEL_DIR,
     DIFFUSION_MODELS,
 )
+from iopaint.downloader import drop_mirror_endpoint
 from iopaint.i18n import cli_text
 from iopaint.runtime import (
     setup_model_dir,
@@ -507,11 +508,16 @@ def start(
     if not local_files_only and not hub_is_reachable():
         # 断网 / DNS 污染时 huggingface_hub.model_info 会在 TCP connect 上挂死
         # （它那个 GET 没有超时），from_pretrained 就永远卡住。探不到就用本地缓存。
-        logger.warning(
-            "HuggingFace hub is unreachable (offline / DNS blocked?), "
-            "use local model cache only"
-        )
-        local_files_only = True
+        # 镜像域名挂了但官方站通着时先退回直连（hub 已 import 就改不动 endpoint，
+        # 所以这里只在 start 启动早期、hub 还未被拉起来时才有意义）。
+        if drop_mirror_endpoint() and hub_is_reachable():
+            logger.warning("HuggingFace mirror is unreachable, use huggingface.co")
+        else:
+            logger.warning(
+                "HuggingFace hub is unreachable (offline / DNS blocked?), "
+                "use local model cache only"
+            )
+            local_files_only = True
     if local_files_only:
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
         os.environ["HF_HUB_OFFLINE"] = "1"

@@ -15,9 +15,10 @@ import numpy as np
 import torch
 from iopaint.const import MPS_UNSUPPORT_MODELS
 from loguru import logger
-from torch.hub import download_url_to_file, get_dir
+from torch.hub import get_dir
 import hashlib
 
+from iopaint.downloader import download_file
 from iopaint.exceptions import ModelLoadError
 from iopaint.i18n import cli_text
 from iopaint.runtime import device_str
@@ -47,6 +48,16 @@ def get_cache_path_by_url(url):
     filename = os.path.basename(parts.path)
     cached_file = os.path.join(model_dir, filename)
     return cached_file
+
+
+def download_url_to_file(
+    url: str, dst: str, hash_prefix: Optional[str] = None, progress: bool = True
+) -> None:
+    """torch.hub.download_url_to_file 的替身：走镜像 + 分块多线程下载。
+
+    名字与参数保持原样，因为 download_model 之外还有代码按这个名字打桩/调用。
+    """
+    download_file(url, dst, sha256_prefix=hash_prefix)
 
 
 def download_model(url, model_md5: str = None):

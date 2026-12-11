@@ -30,6 +30,13 @@ os.environ.setdefault("ONEDNN_PRIMITIVE_CACHE_CAPACITY", "32")
 os.environ.setdefault("LRU_CACHE_CAPACITY", "32")
 os.environ.setdefault("TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT", "256")
 
+# 镜像源与证书必须在首次 import huggingface_hub 之前进环境：hub 在 import 时把
+# HF_ENDPOINT 固化成 constants.ENDPOINT，/requests 的 CA 也只认当时的
+# REQUESTS_CA_BUNDLE。放在包初始化最前面，任何子模块 import 之前都跑到。
+from iopaint.downloader import setup_download_env
+
+setup_download_env()
+
 import warnings
 
 from PIL import Image
